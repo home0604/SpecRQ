@@ -3,6 +3,8 @@ Copied verbatim from experiments/50_vq_cbspace/l4.py (FIELDS / NEWF / key / tab_
 restructure step 2b, so the runtime build of the VQ draft does not import the search driver; the search driver (l4.py)
 stays in experiments and keeps its own copy. tools/check_paths_migration.py asserts that both agree.
 RG (the e2e ragged-query field, added by the vqb draft) is not a search field: rg_cfg / rg_key handle it.
+cfg_sizes / tpl_name / cfg_tpl (2026-12-03): the codebook template a key is built for (d, K per stage), e.g. d4K256,
+d8K256x2, d8K256+K16; the vqb draft checks that a given key matches its codebook file.
 """
 from __future__ import annotations
 
@@ -67,11 +69,31 @@ def parse_key(k):
     return c
 
 
-def rg_cfg(k):
+def cfg_sizes(c):
+    """codebook sizes per stage of a config: [K] or [K, K2] (LK2 opt-in, else K2 = K)"""
+    return [1 << c["LK"]] + ([k2(c)] if c["S"] == 2 else [])
+
+
+def tpl_name(d, sizes):
+    """template name of a VQ draft format: d<d>K<K1>, 2 stages d<d>K<K>x2 (same K) or d<d>K<K1>+K<K2>"""
+    s = f"d{d}K{sizes[0]}"
+    if len(sizes) == 2:
+        s += "x2" if sizes[1] == sizes[0] else f"+K{sizes[1]}"
+    return s
+
+
+def cfg_tpl(c):
+    return tpl_name(c["D"], cfg_sizes(c))
+
+
+def rg_cfg(k, tpl=None):
+    """e2e (RG) config of an l4 key: FC forced 0, RG 1; PS 0, E0 1 (128-token block mean), SC 1 required; d 4 / 8,
+    K <= 256, 1 or 2 stages (vqgen_l4.cuh); tpl (template name) given: the key's D / LK / S / LK2 must match it"""
     c = parse_key(k)
     c["FC"] = 0  # the e2e combine merges the VQ slots with the bf16 window / sink slots
     c["RG"] = 1
-    assert c["PS"] == 0 and c["E0"] == 1 and c["SC"] == 1 and c["D"] == 4 and c["LK"] == 8 and c["S"] == 1, k
+    assert c["PS"] == 0 and c["E0"] == 1 and c["SC"] == 1 and c["D"] in (4, 8) and c["LK"] <= 8 and c["S"] in (1, 2), k
+    assert tpl is None or cfg_tpl(c) == tpl, (k, cfg_tpl(c), tpl)
     return c
 
 

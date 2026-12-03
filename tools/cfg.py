@@ -1,6 +1,8 @@
 """SpecRQ run config loader (configs/defaults.toml; usage notes at the top of that file).
 
-Resolution, later wins: defaults -> [hosts.<host>] (socket.gethostname(), or env SR_HOST) -> configs/presets/<preset>.toml
+Resolution, later wins: defaults -> [hosts.<host>] (socket.gethostname(), or env SR_HOST; host blocks come from
+configs/defaults.toml plus the optional local file configs/hosts.local.toml or env SR_HOSTS_FILE, see
+configs/hosts.example.toml) -> configs/presets/<preset>.toml
 (argument, else env SR_PRESET) -> env SR_<SECTION>_<KEY> -> overrides "section.key=value". ${section.key} and ${REPO}
 in strings are expanded after the merge. The result carries "_meta" (host, profile, preset, sources); cfg_hash() hashes
 everything else (canonical JSON, sha256, 12 hex).
@@ -128,14 +130,27 @@ def _expand(c):
     raise ValueError("unresolved ${...} references (cycle?)")
 
 
+def hosts_file():
+    """optional local host profiles: env SR_HOSTS_FILE, else configs/hosts.local.toml if it exists (git-ignored; a new
+    machine copies configs/hosts.example.toml there). None if neither."""
+    p = os.environ.get("SR_HOSTS_FILE") or None
+    if p:
+        return Path(p)
+    p = CONF / "hosts.local.toml"
+    return p if p.is_file() else None
+
+
 def load(preset=None, overrides=(), host=None):
     c = _read(CONF / "defaults.toml")
     hosts = c.pop("hosts", {})
+    hf = hosts_file()
+    if hf is not None:  # [hosts.<name>] blocks of the local file; a name that is also in defaults.toml replaces it
+        hosts.update(_read(hf).get("hosts", {}))
     host = host or os.environ.get("SR_HOST") or socket.gethostname().split(".")[0]
     srcs = ["configs/defaults.toml"]
     if host in hosts:
         _merge(c, hosts[host], f"hosts.{host}")
-        srcs.append(f"hosts.{host}")
+        srcs.append(f"hosts.{host}" + (f" ({hf})" if hf is not None and host in _read(hf).get("hosts", {}) else ""))
     preset = preset or os.environ.get("SR_PRESET") or None
     if preset:
         p = Path(preset) if preset.endswith(".toml") else CONF / "presets" / f"{preset}.toml"

@@ -1,0 +1,23 @@
+# Host profile template for a new machine. Copy it to configs/hosts.local.toml (git-ignored), rename the block to this
+# machine's short hostname (`hostname -s`) or keep "myhost" and `export SR_HOST=myhost`, and fill in the values.
+# tools/cfg.py merges [hosts.<name>] over configs/defaults.toml; another file can be given with env SR_HOSTS_FILE=<path>.
+# Only keys that exist in configs/defaults.toml are allowed (typo guard). Check the result with `python -m specrq.paths`.
+# Every other path (codebooks, prompts, outputs, temp, logs) derives from paths.data, so these few keys are enough when
+# the share bundle (tools/share_bundle.sh) is extracted into paths.data.
+
+[hosts.myhost]
+# local-disk working root: extract the bundle here (tar -xf specrq_bundle.tar -C <this dir>); outputs, logs and
+# compile caches are written under it too
+paths.data = "/path/to/specrq_data"
+# parent dir of the model; the model itself must be <paths.models>/llama3.1_8b_instruct (or set paths.model)
+paths.models = "/path/to/models"
+# python of the env from docs/share/environment.yml (needs torch / triton / flashinfer; python >= 3.11)
+envs.torch_py = "/path/to/conda/envs/specrq/bin/python"
+# CUDA toolkit for the VQ kernel builds (nvcc 12.9 is what we use; empty = first of kernel.cuda_home_search)
+host.cuda_home = "/usr/local/cuda-12.9"
+# conda.sh that tools/run_tmux.sh sources before `conda activate <env>`
+host.conda_sh = "/path/to/miniconda3/etc/profile.d/conda.sh"
+# parallel nvcc jobs of extension builds
+host.compile_jobs = 6
+# optional CPU pinning of tools/run_tmux.sh jobs: CPUs (taskset list) of the NUMA node of each GPU; [] = nice only
+host.cpu_groups = []

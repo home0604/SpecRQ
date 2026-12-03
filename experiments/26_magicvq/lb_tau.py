@@ -19,6 +19,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mv_common import MODEL, OUTROOT, SINKS, bits_of, draft_specs, kv_tokens_equiv, make_quant  # noqa: E402,F401
 from lb_tasks import LB_TASKS, SYN_TASKS, lb_prompts, load_haystack_books, syn_prompts  # noqa: E402
+from specrq import attn as SA  # noqa: E402  (plug-in backends: SA.load_plugins)
 from specrq import paths as SP  # noqa: E402  (repo root on sys.path via mv_common; configs/defaults.toml [paths])
 from specrq.tau import gen as TG  # noqa: E402
 from specrq.tau import tfpass as TF  # noqa: E402
@@ -28,6 +29,7 @@ from specrq.tau.model import M  # noqa: E402
 
 
 def main():
+    SA.load_plugins()  # user backends (env SR_ATTN_MODULES / --attn_module FILE): their names resolve via reference_kv
     ap = argparse.ArgumentParser()
     ap.add_argument("--ctx", type=int, required=True)
     ap.add_argument("--tasks", nargs="+", default=LB_TASKS + SYN_TASKS)
@@ -79,6 +81,8 @@ def main():
         res = {"config": {**vars(a), "task": task, "specs": specs, "bits": {n: bits_of(s, kvqs) for n, s in specs.items()},
                           "kv_tokens_equiv": {n: kv_tokens_equiv(s, kvqs, a.ctx) for n, s in specs.items()},
                           "model": MODEL}, "per_prompt": [], "skipped": []}
+        if SA.PLUGINS:  # opt-in (key absent without plug-ins)
+            res["config"]["attn_plugins"] = SA.plugin_info()
         if os.path.exists(out_path + ".partial"):
             old = json.load(open(out_path + ".partial"))
             if set(old["config"]["specs"]) == set(specs):

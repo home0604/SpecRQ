@@ -145,6 +145,12 @@ cuda_home_search = ["${paths.cuda_local}", "/usr/local/cuda-12.9"]   # after VQB
 cc = [9, 0]
 key = "D4_LK8_S1_NW16_STG2_SUB2_RK16_RV16_MB128_LD0_LZ1_JS1_IL0_A320_TF1_QP1_RS1_PS0_FC0_SC1_E01_AG2_ACC161"
 
+[kernel.sm_80]
+# A100 E13 R sweep (results/E13_a100_cbsel/rsweep.md): P12 d4 K256 R* key at 32k B2 / B4 and 64k B1 / B2 (B1 32k / 64k B4 best
+# is R8, <= 0.8 % faster); no ACC16 on sm_80 (A68). Other templates: --vqb_key TPL=KEY or specrq.attn.vqb.default_key
+cc = [8, 0]
+key = "D4_LK8_S1_NW16_STG2_SUB2_RK16_RV16_MB128_LD0_LZ1_JS1_IL0_A321_TF1_QP1_RS1_PS0_FC0_SC1_E01_AG2"
+
 [kernel.sm_89]
 # RTX 4090: the H200 schedule with NW 8 (smem 98,336 B <= 99 KB)
 cc = [8, 9]
@@ -178,3 +184,11 @@ host.cpu_groups = [{gpus = [0, 1, 2, 3], cpus = "0-15,32-47"}, {gpus = [4, 5, 6,
 # 1x H200 NVL (GPU 0 on NUMA node 1; results/E7/h200_tp1_*.md, results/E11/gov_e2e_h200/README.md)
 host.cuda_home = "/usr/local/cuda-12.9"                # recorded as the vqb build cuda_home of the H200 e2e runs
 host.cpu_groups = [{gpus = [0], cpus = "24-47,120-143"}]
+
+[hosts.octopus]
+# 2x A100-PCIE-40GB (no P2P), 1 NUMA node, 20 cores x 2 threads (siblings i / i+20); /hai/home is not mounted there,
+# the code is a snapshot under /data/lsh/wt (results/E13_a100_cbsel/README.md); the model lives under /data/lsh/models
+paths.models = "/data/lsh/models"
+host.compile_jobs = 12
+host.cuda_home = "${paths.cuda_local}"                 # local CUDA 12.9 copy from shark (vqgen_l4 needs nvcc >= 12.9)
+host.cpu_groups = [{gpus = [0], cpus = "0-9,20-29"}, {gpus = [1], cpus = "10-19,30-39"}]

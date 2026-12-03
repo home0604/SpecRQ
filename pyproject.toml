@@ -1,0 +1,50 @@
+# SpecRQ: `pip install -e .` installs the `specrq` package (editable; the drivers under experiments/ and the wrappers
+# under benchmarks/ run from the clone). CUDA kernels are not built at install time: they are JIT-built on first use
+# (torch.utils.cpp_extension / Triton), FlashInfer-style. Pinned versions of the env we ran: docs/share/requirements.txt.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "specrq"
+version = "0.1.0"
+description = "VQ-compressed KV draft for self-speculative decoding (Llama-3.1-8B): attention backends, spec-dec loop, teacher-forced tau, codebook training"
+requires-python = ">=3.11"
+dependencies = [
+    "torch==2.4.1",
+    "triton==3.0.0",
+    "transformers==4.46.3",
+    "tokenizers==0.20.3",
+    "safetensors>=0.4",
+    "sentencepiece",
+    "accelerate",
+    "numpy",
+    "tqdm",
+    "psutil",
+    "ninja",
+]
+
+[project.optional-dependencies]
+# e2e fast paths: FlashInfer (--bf16_attn fi; wheel index in docs/share/requirements.txt). Marlin INT4 draft weights
+# are built from source (README), not on PyPI.
+e2e = ["flashinfer-python==0.2.0.post2"]
+# data: PG-19 / LongBench / pile-val loaders (tau tasks, codebook training data)
+data = ["datasets", "pandas", "pyarrow"]
+train = ["scipy"]
+test = ["pytest>=7"]
+all = ["specrq[e2e,data,train,test]"]
+
+[tool.setuptools.packages.find]
+include = ["specrq*"]
+
+[tool.setuptools.package-data]
+"*" = ["csrc/*", "csrc/**/*", "*.cu", "*.cuh", "*.cpp", "*.h"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "gpu: needs a CUDA GPU (deselect with -m 'not gpu')",
+    "model: needs the Llama-3.1-8B-Instruct weights at paths.model",
+    "bundle: needs the input bundle (codebooks / prompts / results_tables) under paths.data",
+]

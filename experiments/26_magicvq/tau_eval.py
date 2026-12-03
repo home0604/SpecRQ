@@ -23,6 +23,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mv_common import CB, EOS, POST, make_quant, SINKS, kv_tokens_equiv, MODEL, OUTROOT, KVQuant, attend, bits_of, build_prompts, draft_specs, kivi_fake, \
     load_books, rope  # noqa: E402,F401
+from specrq import attn as SA  # noqa: E402  (plug-in backends: SA.load_plugins)
 from specrq.tau import gen as TG  # noqa: E402
 from specrq.tau import tfpass as TF  # noqa: E402
 from specrq.tau import views as TV  # noqa: E402
@@ -84,6 +85,7 @@ def run_qual(a, f, tok, books, specs, kvqs, Kst, Vst, cs, out_path, t0):
 
 
 def main():
+    SA.load_plugins()  # user backends (env SR_ATTN_MODULES / --attn_module FILE): their names resolve via reference_kv
     ap = argparse.ArgumentParser()
     ap.add_argument("--ctx", type=int, required=True)
     ap.add_argument("--n", type=int, default=8)
@@ -128,6 +130,8 @@ def main():
     res = {"config": {**vars(a), "specs": specs, "bits": {n: bits_of(s, kvqs) for n, s in specs.items()},
                       "kv_tokens_equiv": {n: kv_tokens_equiv(s, kvqs, a.ctx) for n, s in specs.items()},
                       "model": MODEL}, "per_prompt": []}
+    if SA.PLUGINS:  # opt-in (key absent without plug-ins)
+        res["config"]["attn_plugins"] = SA.plugin_info()
     for sname, prompts in sets.items():
         for pi, p in enumerate(prompts[: a.limit]):
             t1 = time.time()

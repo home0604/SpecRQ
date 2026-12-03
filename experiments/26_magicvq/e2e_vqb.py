@@ -1,13 +1,17 @@
 """E11 e2e (opt-in): the reported VQ KV draft in the REAL e2e decode loop = e2e_real.py + the vqb draft + its records.
 
 Restructure step 2b (2026-12-03): the draft itself (format, encoders, vqgen_l4 kernel build, attention, plan tuning,
-selftest) is the attention backend specrq/attn/vqb.py (config name vqp<tag>b128kvL1+r<R>, see there); the loop is
-specrq/specdec (attention-agnostic). This file is the DRIVER: the e2e_real CLI plus
-  --vqb_key KEY            l4 kernel key (any FC is forced to 0, PS must be 0, E0 must be 1; RG 1 is added); default by
-                           device (configs/defaults.toml kernel.sm_90 / kernel.sm_89)
+selftest) is the attention backend specrq/attn/vqb.py (config name vqp<tag>b128kvL<k>+r<R>, see there; the codebook
+template d / K per stage comes from the file); the loop is specrq/specdec (attention-agnostic). This file is the DRIVER:
+the e2e_real CLI plus
+  --vqb_key KEY            l4 kernel key (any FC is forced to 0, PS must be 0, E0 must be 1; RG 1 is added) for the vqb
+                           configs whose template matches its D / LK / S / LK2; default by device and template
+                           (specrq.attn.vqb.default_key: configs/defaults.toml kernel.sm_90 / kernel.sm_89 for d4K256)
+  --vqb_key TPL=KEY[,TPL=KEY ..]   per template (e.g. d8K256=..., d8K256+K16=...; may be repeated)
   --vqb_splits 1 2 4 ..    VQ split counts tried by the tuner (default kernel.splits)
   selftest                 the vqb kernel path vs an fp32 reference on synthetic ragged data, on every rank before the
-                           model loads; failure aborts ('[vqb] selftest ...' log line, draft_tune.vqb.selftest)
+                           model loads, once per (tag, k) of the vqb configs in --configs (none: the h4o4 one, as
+                           before); failure aborts ('[vqb] selftest ...' log lines, draft_tune.vqb.selftest)
   plan cache               env VQB_PLAN_CACHE=<json> (else kernel.plan_cache) pins the tuned attention plans per (device,
                            world, M, B, T, prompt lengths, draft) for the process and for later processes (A50;
                            specrq/specdec/plan_cache.py)
@@ -145,10 +149,11 @@ def cfg_mem_end(r, draft=None):
 
 # ------------------------------------------------------------------------------------------------------------ main
 def main():
+    A.load_plugins()  # user backends (env SR_ATTN_MODULES / --attn_module FILE); e2e_real.main finds them loaded
     argv = sys.argv
-    if "--vqb_key" in argv:
+    while "--vqb_key" in argv:
         i = argv.index("--vqb_key")
-        OPT["key"] = argv[i + 1]
+        VQ.set_keys(argv[i + 1])
         del argv[i:i + 2]
     if "--vqb_splits" in argv:
         i = argv.index("--vqb_splits")
@@ -167,21 +172,31 @@ def main():
     L.Attn = attn
     L.tune_plan = cached_tune(L.tune_plan)
 
+    # vqb configs of this run (tag, k): one selftest each (none -> the h4o4 selftest, as before)
+    cfgs = argv[argv.index("--configs") + 1:] if "--configs" in argv else []
+    cfgs = cfgs[:next((j for j, x in enumerate(cfgs) if x.startswith("--")), len(cfgs))]
+    tpls = sorted({VQ.parse_name(c.split(":")[0])[:2] for c in cfgs if VQ.parse_name(c.split(":")[0])})
+
     class ShardST(L.Shard):  # selftest before the model weights load (after process-group init)
         def __init__(self):
             torch.cuda.set_device(M.RANK)
             if OPT["key"] is None:
-                OPT["key"] = KEYS[tuple(torch.cuda.get_device_capability())]
+                OPT["key"] = KEYS.get(tuple(torch.cuda.get_device_capability()))
             M.log(f"[vqb] cfg {CFG_HASH} profile {CFG['_meta']['profile']} preset {CFG['_meta']['preset']} "
-                  f"key {OPT['key']} enc {ENC['impl']} plan_cache {os.environ.get('VQB_PLAN_CACHE') or CFG['kernel']['plan_cache'] or '-'}")
-            t0 = time.time()
-            st = selftest()
-            st["sec"] = round(time.time() - t0, 1)
-            VQ.SELFTEST = st
-            M.log(f"[vqb] selftest {'PASS' if st['pass'] else 'FAIL'} key {st['key']}: "
-                  + "; ".join(f"q{c['qpos']} vhi{c['vhi']} rel {c['rel_max']:.2e}/{c['rel_mean']:.2e}"
-                              for c in st["cases"]))
-            assert st["pass"], st
+                  f"key {OPT['key']} enc {ENC['impl']} plan_cache {os.environ.get('VQB_PLAN_CACHE') or CFG['kernel']['plan_cache'] or '-'}"
+                  + (f" keys {VQ.OPT_TPL}" if VQ.OPT_TPL else ""))
+            recs = {}
+            for tag, lv in (tpls or [("h4o4", 1)]):
+                t0 = time.time()
+                st = selftest(tag=tag, level=lv)
+                st["sec"] = round(time.time() - t0, 1)
+                recs[f"{tag}:L{lv}"] = st
+                M.log(f"[vqb] selftest {'PASS' if st['pass'] else 'FAIL'} key {st['key']}"
+                      + (f" ({tag} L{lv} {st['template']}, {st['key_source']})" if tpls else "") + ": "
+                      + "; ".join(f"q{c['qpos']} vhi{c['vhi']} rel {c['rel_max']:.2e}/{c['rel_mean']:.2e}"
+                                  for c in st["cases"]))
+                assert st["pass"], st
+            VQ.SELFTEST = recs if tpls else recs["h4o4:L1"]
             super().__init__()
 
     class ShardM(ShardST):

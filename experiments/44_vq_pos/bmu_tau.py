@@ -216,6 +216,8 @@ def selftest_bnorm():
 
 
 def main():
+    import specrq.attn
+    specrq.attn.load_plugins()  # user backends (env SR_ATTN_MODULES / --attn_module FILE), before argv is read
     if sys.argv[1:] == ["--selftest"]:
         selftest_clus()
         selftest_bnorm()

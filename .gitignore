@@ -8,3 +8,7 @@ ckpts/
 wandb/
 .specrq_env
 .nfs*
+
+# local host profile of a new machine (copy of configs/hosts.example.toml)
+configs/hosts.local.toml
+*.egg-info/

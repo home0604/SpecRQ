@@ -126,6 +126,7 @@ def cocheck(own):
 
 # ------------------------------------------------------------------------------------------------------------- main
 def main():
+    A.load_plugins()  # user backends: env SR_ATTN_MODULES / --attn_module FILE (specrq.attn; nothing set = no-op)
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
     ap.add_argument("--ctx", type=int, required=True)
@@ -214,6 +215,8 @@ def main():
     rec = {"args": vars(a), "world": WORLD, "nvsmi_apps_start": nvsmi_apps(), "cotenants_start": cot(),
            "co_start": cocheck(own)}
     rec["lut_lazy_max"] = EK.LAZY_MAX
+    if A.PLUGINS:  # opt-in (key absent without plug-ins)
+        rec["attn_plugins"] = A.plugin_info()
     rec["marlin_tile"] = os.environ.get("MV_MARLIN_TILE", "-1,-1")  # draft Marlin (thread_k, thread_n)
     rec["lut_variant"] = getattr(EK, "LUT_VARIANT", None)  # E10 p3: MV_LUT_VARIANT (None/"" = original kernel)
     if AT.VQ_WAVE or EK.VQ_ATTN:  # opt-in E7/E10 options (keys absent on the default path)

@@ -1,0 +1,15 @@
+# SpecRQ share snapshot: conda env of our e2e / tau / kernel runs (2026-12-03).
+# Source: `conda env export -n nestvq --no-builds` (conda env nestvq, python 3.11.18) + the venv /data/lsh/envs/nestvq_fi
+# that adds flashinfer 0.2.0.post2 (wheel cu121 / torch 2.4) on top of it; trimmed to the packages the shared code
+# imports (pip part = requirements.txt). NOT tested as a fresh install.
+#   conda env create -f docs/share/environment.yml && conda activate specrq
+# Then build Marlin from source (README "설치"). Build toolchain (not conda): CUDA toolkit with nvcc 12.9 for the
+# VQ attention kernel (torch itself is cu121), /usr/bin/gcc-11 and /usr/bin/g++-11, ninja (pip).
+name: specrq
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - -r requirements.txt

@@ -10,6 +10,7 @@
 #      job as env OMP_NUM_THREADS=MKL_NUM_THREADS=host.omp_threads TOKENIZERS_PARALLELISM=false nice -n host.nice
 #      taskset -c <CPUs of its GPUs in host.cpu_groups> (host profile of this machine; SR_HOST=<name> picks another).
 #      Pin on (default): skipped when the command itself calls nice / taskset. SR_TMUX_PIN=0: the job runs exactly as before. The runner and meta record the config hash and host profile.
+#      The caller's SR_* / SPECRQ_* / MARLIN_SRC / HF_DATASETS_OFFLINE are forwarded into the job (tmux drops the caller env).
 # Files: $SPECRQ_DATA/logs/<name>.{log,meta.json,sh}. meta gets end/exit_code on finish.
 # Monitor: tmux attach -t sr-<name> (while running) | tail -f <paths.logs>/<name>.log | tools/jobs.sh. The session closes itself when the job ends.
 set -euo pipefail
@@ -24,7 +25,7 @@ eval "$CFGSH"
 DATA=${SPECRQ_DATA:-$PATHS_DATA}
 if [[ -n ${SPECRQ_DATA:-} ]]; then LOGDIR=$DATA/logs; TEMP=$DATA/temp; HFH=$DATA/hf_cache  # SPECRQ_DATA wins, as before
 else LOGDIR=$PATHS_LOGS; TEMP=$PATHS_TEMP; HFH=$PATHS_HF_HOME; fi
-mkdir -p "$LOGDIR"
+mkdir -p "$LOGDIR" "$TEMP/tmp"  # the job's TMPDIR (nvcc writes its temp files there; a new paths.data has none yet)
 CONDA_SH=${SPECRQ_CONDA_SH:-$HOST_CONDA_SH}
 SESS="sr-$NAME"; LOG="$LOGDIR/$NAME.log"; META="$LOGDIR/$NAME.meta.json"; RUNNER="$LOGDIR/$NAME.sh"
 tmux has-session -t "=$SESS" 2>/dev/null && { echo "session $SESS already exists"; exit 1; }
@@ -36,6 +37,15 @@ if [[ "$GPUS" != none ]]; then
   done
 fi
 CMD=$(printf '%q ' "$@")
+# tmux does not hand the caller's environment to the new session, so the config-selecting variables are forwarded into
+# the runner (else the job would resolve another host profile / preset than this script did): SR_* (SR_HOST,
+# SR_HOSTS_FILE, SR_PRESET, SR_<SECTION>_<KEY>), SPECRQ_* (e.g. SPECRQ_RESULTS), MARLIN_SRC, HF_DATASETS_OFFLINE.
+# Appended to the runner's export line only when set (an empty caller env leaves the runner unchanged); SPECRQ_DATA is
+# exported anyway and SR_TMUX_PIN is read by this script only.
+FWD=""
+for n in $(compgen -e | grep -E '^(SR_[A-Za-z0-9_]+|SPECRQ_[A-Za-z0-9_]+|MARLIN_SRC|HF_DATASETS_OFFLINE)$' | grep -vxE 'SPECRQ_DATA|SR_TMUX_PIN' | LC_ALL=C sort); do
+  FWD+=" $n=$(printf '%q' "${!n}")"
+done
 PIN=""; CPUS=""
 SELFPIN=0; [[ " $* " =~ [[:space:]](nice|taskset)[[:space:]] ]] && SELFPIN=1
 if [[ $TMUX_PIN == 1 && $SELFPIN == 1 ]]; then
@@ -60,7 +70,7 @@ cat > "$RUNNER" <<RUN
 source $CONDA_SH
 conda activate $ENV
 cd $REPO
-export HF_HOME=$HFH PYTHONUNBUFFERED=1 SPECRQ_DATA=$DATA
+export HF_HOME=$HFH PYTHONUNBUFFERED=1 SPECRQ_DATA=$DATA$FWD
 T=$TEMP; export TMPDIR=\$T/tmp TORCHINDUCTOR_CACHE_DIR=\$T/inductor_cache TRITON_CACHE_DIR=\$T/triton_cache TORCH_EXTENSIONS_DIR=\$T/torch_extensions PIP_CACHE_DIR=\$T/pip_cache XDG_CACHE_HOME=\$T/xdg_cache
 $( [[ "$GPUS" != none ]] && echo "export CUDA_VISIBLE_DEVICES=$GPUS" )
 ${PIN}$CMD 2>&1 | tee -a $LOG

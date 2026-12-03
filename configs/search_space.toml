@@ -250,7 +250,7 @@ status = "searched"
 desc = "table replicas RK / RV (bank conflicts vs smem)"
 values = ["max that fits", "1/2", "1/4", "1"]
 status = "searched"
-finding = "conflict-free count needed (R >= 8 for 16 B entries); fewer replicas never bought back occupancy"
+finding = "conflict-free count needed (R >= 8 for 16 B entries); fewer replicas never bought back occupancy. A100 E13 R sweep (2026-12-03, results/E13_a100_cbsel/rsweep.md, 7 k-means templates x R 1-16, 32k / 64k x B 1-4, M 1): R* differs by template (P0 d8 R4, P6 / P13 d4 R16, P12 R8-16, 2-stage d8 R8); a wrong R costs up to 1.38x; the fastest template depends on R (R2 / R4: P0 by 10-24 %, R16: P6), and with R free P6 R16 is fastest at every shape (P13 +1-5 %, P0 R4 +7-13 %, P12 +16-23 %, 2-stage 1.6-1.8x); d4 R2 / R4 are 2-8 % slower than R1 (A69)"
 [layer.kernel.codebook_placement]
 desc = "split ONE codebook across the memory hierarchy by entry access frequency (VQ-LLM codebook cache, HPCA 2025): entries relabelled by frequency offline, hottest n_reg in registers, next up to n_shared in smem, rest in global / L2; generalised here to per-tier replication (hot entries more smem replicas than cold) -- placement only, the codebook and tau are unchanged"
 values = ["n_reg 0..16", "n_shared tiers", "per-tier replicas (hot R16 / cold R1-R4)", "cold tier in global / L2"]
