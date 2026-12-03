@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tau_eval as TE  # noqa: E402
 from mv_common import MODEL, OUTROOT, SINKS, bits_of, draft_specs, kv_tokens_equiv, make_quant  # noqa: E402
 from lb_tasks import LB_TASKS, SYN_TASKS, lb_prompts, load_haystack_books, syn_prompts  # noqa: E402
+from specrq import paths as SP  # noqa: E402  (repo root on sys.path via mv_common; configs/defaults.toml [paths])
 
 
 def main():
@@ -61,7 +62,7 @@ def main():
     Kst = [torch.empty(maxT, f.Hkv, f.D, device="cuda", dtype=torch.bfloat16) for _ in range(f.nl)]
     Vst = [torch.empty(maxT, f.Hkv, f.D, device="cuda", dtype=torch.bfloat16) for _ in range(f.nl)]
     cs = f.cos_sin(torch.arange(maxT, device="cuda"))
-    out_dir = os.path.join(OUTROOT, "lb")
+    out_dir = SP.get("tau_lb")  # = <paths.outroot>/lb
     os.makedirs(out_dir, exist_ok=True)
     gammas = list(range(1, a.G + 1))
     if a.multiturn:

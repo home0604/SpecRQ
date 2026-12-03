@@ -17,12 +17,14 @@ entries are null.
 """
 import argparse
 import json
-import math
+import sys
 from pathlib import Path
 
 import torch
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.append(str(REPO))
+from specrq.vq import mix as VM  # noqa: E402  (the mix itself lives in specrq/vq/mix.py since restructure step 2a)
 ap = argparse.ArgumentParser()
 ap.add_argument("--a", required=True)
 ap.add_argument("--b", required=True)
@@ -40,12 +42,7 @@ a = ap.parse_args()
 
 A, B = torch.load(a.a, weights_only=False), torch.load(a.b, weights_only=False)
 NL = len(A["cb"])
-if a.pad_stages:
-    assert len(B["cb"]) == NL and A["layout"] == B["layout"] and len(A["sizes"]) <= len(B["sizes"])
-    assert list(B["sizes"][:len(A["sizes"])]) == list(A["sizes"]) or len(A["sizes"]) == 1
-    assert not A.get("per_pos") and not B.get("per_pos")
-else:
-    assert len(B["cb"]) == NL and A["layout"] == B["layout"] and len(A["sizes"]) == len(B["sizes"]) == 1, "1-stage files only"
+VM.check_mixable(A, B, a.pad_stages)
 err = {}
 for r in json.load(open(a.proxy))["rows"]:
     if r["config"] in (a.cfg_a, a.cfg_b):
@@ -56,50 +53,14 @@ if a.pad_stages:
 gain = {l: (None if err[(l, a.cfg_a)] is None or err[(l, a.cfg_b)] is None else err[(l, a.cfg_a)] - err[(l, a.cfg_b)])
         for l in range(NL)}
 if a.layers_b:
-    lb = set()
-    for part in a.layers_b.split(","):
-        x, _, y = part.partition("-")
-        lb |= set(range(int(x), int(y or x) + 1))
+    lb = VM.parse_layers(a.layers_b)
 else:
     order = sorted(range(NL), key=lambda l: -gain[l])
-    lb = set(order[:a.n] if a.rank == "top" else order[-a.n:])
-lb = sorted(lb)
-pick = lambda l: B if l in lb else A  # noqa: E731
-
-
-def ld_(f, l):
-    """layer l's sub-vector length in file f (its d_layer if it is a mix)"""
-    return f["d_layer"][l] if f.get("d_layer") is not None else f["d"]
-
-
-def lbits(f, l):
-    """bits / element of layer l in file f: its non-zero stages (zero-padded stages carry no bits)"""
-    return sum(math.log2(c.shape[1]) for c in f["cb"][l][0] if bool(c.abs().sum() > 0)) / ld_(f, l)
-
-
-bits_a, bits_b = (sum(math.log2(c) for c in A["sizes"]) / A["d"], sum(math.log2(c) for c in B["sizes"]) / B["d"])
-if a.pad_stages:
-    mean_bits = sum(lbits(pick(l), l) for l in range(NL)) / NL
-else:
-    mean_bits = sum(bits_b if l in lb else bits_a for l in range(NL)) / NL
-
-
-def cbs(l):
-    """layer l's stage list; zero-padded to B's stage count under --pad_stages"""
-    src = pick(l)["cb"][l]
-    out = []
-    for kv in range(2):
-        st_l = list(src[kv])
-        for s_ in range(len(st_l), len(B["sizes"])):
-            z = B["cb"][l][kv][s_]
-            st_l.append(torch.zeros(z.shape[0], z.shape[1], st_l[0].shape[-1], dtype=z.dtype))  # the layer's own d
-        out.append(st_l)
-    return out
-st = {k: v for k, v in B.items() if k not in ("cb", "mu", "sd", "trained")}
-st.update(d=B["d"], d_layer=[ld_(pick(l), l) for l in range(NL)], sizes=list(B["sizes"]),
-          cb=[cbs(l) if a.pad_stages else pick(l)["cb"][l] for l in range(NL)], mu=[pick(l)["mu"][l] for l in range(NL)], sd=[pick(l)["sd"][l] for l in range(NL)],
-          trained=dict(tag=a.tag, kind=f"per-layer mix: {a.cfg_b} in {len(lb)} layers, {a.cfg_a} elsewhere", layers_b=lb,
-                       src_a=a.a, src_b=a.b, mean_bits=mean_bits))
+    lb = sorted(set(order[:a.n] if a.rank == "top" else order[-a.n:]))
+mean_bits = VM.mean_bits(A, B, lb, a.pad_stages)
+st = VM.mix(A, B, lb, a.pad_stages,
+            trained=dict(tag=a.tag, kind=f"per-layer mix: {a.cfg_b} in {len(lb)} layers, {a.cfg_a} elsewhere", layers_b=lb,
+                         src_a=a.a, src_b=a.b, mean_bits=mean_bits))
 out = Path(a.out) / f"cb_{a.tag}.pt"
 torch.save(st, out)
 rec = dict(tag=a.tag, cfg_a=a.cfg_a, cfg_b=a.cfg_b, layers_b=lb, mean_bits=mean_bits, rule=a.layers_b or f"{a.rank} {a.n} by gain",

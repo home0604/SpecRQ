@@ -166,14 +166,14 @@ H200에서는 비트를 바꿔도 kernel 시간이 거의 같고, 4090에서는 
 
 | 경로 | 내용 |
 | --- | --- |
-| `configs/` | 탐색 공간 정의(`search_space.toml` / `.md`), spec-dec 평가 규칙(`specdec_rules.md`), 실행 기본값(`defaults.toml`, `presets/`) |
-| `specrq/space`, `specrq/eval` | 탐색 공간 로더·렌더러, 처리량 모델(fast)과 실측(real) 평가 framework |
-| `experiments/50_vq_cbspace/csrc/vqgen_l4.cuh` | VQ attention kernel (FlashDecoding 방식 split-K, 1-pass online softmax, schedule knob은 compile-time 템플릿 필드) |
-| `experiments/50_vq_cbspace/l4.py`, `full_v1.py` | kernel 빌드·측정 드라이버와 같은 예산의 schedule 탐색 |
-| `experiments/50_vq_cbspace/cb_quality.py`, `export_cb.py`, `mix_cb.py` | k-means codebook 학습, 추론용 파일 export, layer별 배분 파일 생성 |
-| `experiments/26_magicvq/rqd_e2e.py` | e2e fine-tune (total variation 등 학습 목표) |
-| `experiments/26_magicvq/e2e_real.py`, `e2e_vqb.py`, `csrc/vqb_enc.cu` | e2e decode loop (AR / SnapKV / VQ draft), VQ 압축 encoder |
-| `experiments/26_magicvq/run_e2e_govreport_h200.sh` | gov_report / PG-19 e2e 실행 스크립트 (`PRESET=e11gov2` 또는 `e11pg`) |
+| `specrq/attn/` | **attention backend 인터페이스**와 구현 (bf16 전체, SnapKV / StreamingLLM, hybrid, VQ). 새 attention은 backend 클래스 하나를 등록하면 이름(`--configs <name>:<γ>`)으로 바로 실험할 수 있음. VQ kernel 소스는 `specrq/attn/csrc/` |
+| `specrq/specdec/` | attention과 무관한 spec-dec loop: model forward, AR / spec round, greedy 검증·수락, 집계(static / all_active), CUDA graph, 시간 측정 |
+| `specrq/vq/` | VQ codec: 채널 순서, 표준편차·block 평균 정규화, encode / decode, codebook 파일 형식, layer별 배분 |
+| `specrq/paths.py`, `configs/` | 모든 경로와 실행 기본값(`defaults.toml`, `presets/`), 탐색 공간 정의(`search_space.toml` / `.md`), spec-dec 평가 규칙(`specdec_rules.md`) |
+| `specrq/space`, `specrq/eval` | 탐색 공간 로더·렌더러, 처리량 모델(fast)과 실측(real) 평가 |
+| `experiments/26_magicvq/e2e_real.py`, `e2e_vqb.py`, `run_e2e_govreport_h200.sh` | e2e 실행 드라이버 (`PRESET=e11gov2` 또는 `e11pg`) |
+| `experiments/50_vq_cbspace/l4.py`, `full_v1.py` | VQ attention kernel 빌드·측정 드라이버와 같은 예산의 schedule 탐색 |
+| `experiments/50_vq_cbspace/cb_quality.py`, `export_cb.py`, `mix_cb.py`, `experiments/26_magicvq/rqd_e2e.py` | codebook 학습(k-means, e2e fine-tune), export, layer별 배분 |
 | `experiments/44_vq_pos/bmu_tau.py`, `experiments/26_magicvq/lb_tau.py`, `lb_tasks.py`, `mt_tau.py` | teacher-forced τ 측정 (block 평균 VQ draft, multi-turn) |
 | `tools/` | 설정 조회(`cfg.py`), 탐색 공간 md 생성(`space_md.py`), 작업 실행(`run_tmux.sh`) |
 

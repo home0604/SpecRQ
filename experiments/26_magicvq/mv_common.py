@@ -34,6 +34,7 @@ from kvtau_common import KVQuant, rope  # noqa: E402  (read-only reuse)
 if REPO not in sys.path:
     sys.path.append(REPO)
 from specrq import paths as SP  # noqa: E402  (configs/defaults.toml [paths])
+from specrq.vq import format as VF  # noqa: E402  (codebook-file helpers, restructure step 2a)
 
 MODEL = SP.get("model")
 PG19 = SP.get("pg19")
@@ -139,12 +140,7 @@ BF16_TOKEN_BYTES = 32 * 2 * 8 * 128 * 2  # Llama-3.1-8B: layers x (K, V) x kv-he
 def cb_bytes(q, level):
     """bytes of the codebooks (fp16 / bf16) read by a draft step using `level` stages (all layers, K and V); amortized
     over the batch in a real system (counted here per sequence = B = 1 view)."""
-    n = 0
-    for l in range(len(q.cb)):
-        for kv in range(2):
-            for st in q.cb[l][kv][:level]:
-                n += sum(t.numel() for t in (st if isinstance(st, tuple) else (st,)))
-    return 2 * n
+    return VF.cb_bytes(q.cb, level)
 
 
 def bits_of(spec, kvqs):
@@ -154,8 +150,8 @@ def bits_of(spec, kvqs):
         if hasattr(q, "bits_k"):  # CommVQ: fixed rate per side
             bk, bv = q.bits_k(), q.bits_v()
         else:
-            bk = sum(math.log2(c) for c in q.sizes[:spec["lk"]]) / q.d
-            bv = sum(math.log2(c) for c in q.sizes[:spec["lv"]]) / q.d + (16 / 128 if getattr(q, "vnorm", False) else 0)
+            bk = VF.stage_bits(q.sizes, q.d, spec["lk"])
+            bv = VF.stage_bits(q.sizes, q.d, spec["lv"]) + (16 / 128 if getattr(q, "vnorm", False) else 0)
         bk = bk if spec["lk"] else 16.0
         bv = bv if spec["lv"] else 16.0
         return (bk + bv) / 2

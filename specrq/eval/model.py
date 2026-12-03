@@ -38,10 +38,8 @@ L4_NAME = {"p0": "P0 d8 K256", "p6": "d4 K64", "p13": "d4 K128", "p12": "d4 K256
 
 def load_model_cfg():
     """GAMMAS, TENC from configs/defaults.toml [model] via tools/cfg.py (host -> SR_PRESET -> SR_* env), plus the module."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("specrq_cfg", R("tools", "cfg.py"))
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
+    from specrq.paths import cfg_module  # tools/cfg.py as a module (loaded once per process)
+    m = cfg_module()
     c = m.load()
     return tuple(c["model"]["gammas"]), c["model"]["tenc"], c, m
 

@@ -246,11 +246,8 @@ def err_summary(rows):
 def plan(name, task, ctx, drafts, shapes, gammas, prefix=None, out_dir=None, force=False):
     """write a preset toml for run_e2e_govreport_h200.sh and return (path, command, notes). Runs nothing."""
     import tomllib
-    sys_path = M.R("tools")
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("specrq_cfg", os.path.join(sys_path, "cfg.py"))
-    cfgm = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cfgm)
+    from specrq.paths import cfg_module
+    cfgm = cfg_module()
     notes = []
     tags = []
     for dname in drafts:

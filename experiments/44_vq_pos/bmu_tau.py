@@ -45,30 +45,10 @@ MV = os.path.join(HERE, "..", "26_magicvq")
 sys.path.insert(0, MV)
 sys.path.append(os.path.abspath(os.path.join(HERE, "..", "..")))  # repo root
 from specrq import paths as SP  # noqa: E402  (configs/defaults.toml [paths])
+from specrq.vq.norm import block_means, block_sds  # noqa: E402,F401  (moved here from this file)
 
 
-def block_means(x, N, p0=0, skip=0):
-    """x [B, T, H, D] covering positions p0 .. p0+T-1 -> per-position mean of its block (blocks [kN, (k+1)N)); positions
-    < skip (exact sinks) are left out of the means."""
-    B, T, H, D = x.shape
-    out = torch.empty_like(x)
-    k0 = p0 // N
-    for k in range(k0, (p0 + T - 1) // N + 1):
-        a, b = max(k * N - p0, 0), min((k + 1) * N - p0, T)
-        a2 = min(max(a, skip - p0), b - 1)
-        out[:, a:b] = x[:, a2:b].mean(1, keepdim=True)
-    return out
-
-
-def block_sds(x, mb, N, p0=0, skip=0, floor=1e-3):
-    """per-position sd of its block (same blocks / sink exclusion as block_means; mb = block_means(x, ...)), floored."""
-    B, T, H, D = x.shape
-    out = torch.empty_like(x)
-    for k in range(p0 // N, (p0 + T - 1) // N + 1):
-        a, b = max(k * N - p0, 0), min((k + 1) * N - p0, T)
-        a2 = min(max(a, skip - p0), b - 1)
-        out[:, a:b] = ((x[:, a2:b] - mb[:, a2:a2 + 1]) ** 2).mean(1, keepdim=True).sqrt().clamp(min=floor)
-    return out
+# block_means / block_sds moved to specrq/vq/norm.py (restructure step 2a, 2026-12-03); re-exported unchanged.
 
 
 class BlockMuQuant:
@@ -232,41 +212,21 @@ def fp8_cb(cbs):
 
 
 def px_quantizer(q):
-    """KVQuant q -> decode with e4m3-rounded codebooks (q.cb8), encode with q.cb (copy of KVQuant.quant, one change)"""
+    """KVQuant q -> decode with e4m3-rounded codebooks (q.cb8), encode with q.cb (KVQuant.quant = specrq.vq quant_levels,
+    with decode_cbs = q.cb8)"""
     import types
-    sys.path.insert(0, os.path.join(MV, "..", "25_kvtau"))
-    from kvtau_common import encode_stages, gather_cb, to_layout, from_layout
+    sys.path.insert(0, os.path.join(MV, "..", "25_kvtau"))  # kept (sys.path side effect of the old import)
+    from specrq.vq.codec import quant_levels
     q.cb8 = [[fp8_cb(q.cb[l][kv]) for kv in range(2)] for l in range(len(q.cb))]
     q.cb8_err = [[float(sum(((a - b) ** 2).sum() for a, b in zip(q.cb8[l][kv], q.cb[l][kv])).sqrt() /
                         sum((b ** 2).sum() for b in q.cb[l][kv]).sqrt()) for kv in range(2)] for l in range(len(q.cb))]
 
     @torch.no_grad()
     def quant(self, l, kv, x, levels):
-        B, T, H, D = x.shape
-        d = self.d
-        xf = x.float()
-        if self.mu is not None:
-            xf = (xf - self.mu[l][kv]) / self.sd[l][kv]
-        xl = to_layout(xf, self.layout).reshape(B * T, H, D // d, d)
-        if self.per_pos:
-            xl = xl.permute(1, 2, 0, 3).reshape(H * (D // d), B * T, d)
-        else:
-            xl = xl.permute(1, 0, 2, 3).reshape(H, -1, d)
-        nmax = max(levels)
-        codes = encode_stages(xl, self.cb[l][kv][:nmax])
-        out, acc = {}, torch.zeros_like(xl)
-        for s in range(nmax):
-            acc = acc + gather_cb(self.cb8[l][kv][s], codes[s])  # the only change: decode with the e4m3 tables
-            if s + 1 in levels:
-                if self.per_pos:
-                    y = acc.reshape(H, D // d, B * T, d).permute(2, 0, 1, 3).reshape(B, T, H, D)
-                else:
-                    y = acc.reshape(H, B * T, D // d, d).permute(1, 0, 2, 3).reshape(B, T, H, D)
-                y = from_layout(y, self.layout)
-                if self.mu is not None:
-                    y = y * self.sd[l][kv] + self.mu[l][kv]
-                out[s + 1] = y.to(x.dtype)
-        return out
+        # the only change to KVQuant.quant: decode with the e4m3 tables (encode with q.cb; d = self.d, no d_layer)
+        mu, sd = (None, None) if self.mu is None else (self.mu[l][kv], self.sd[l][kv])
+        return quant_levels(x, self.cb[l][kv], self.d, self.layout, levels, mu, sd, self.per_pos,
+                            decode_cbs=self.cb8[l][kv])
     q.quant = types.MethodType(quant, q)
     return q
 

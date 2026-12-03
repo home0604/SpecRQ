@@ -760,20 +760,8 @@ def real_cb(nm, c, layer, Bc, T, tabs=None):
     return out
 
 
-def encode_stages(r, cbs, chunk=1 << 16):
-    """as experiments/25_kvtau/kvtau_common.encode_stages: r [H, N, d] -> greedy residual codes per stage [H, N]"""
-    r = r.clone()
-    codes = []
-    for cb in cbs:
-        cn = (cb * cb).sum(-1)
-        cs = torch.empty(r.shape[:2], dtype=torch.long, device=r.device)
-        for i in range(0, r.shape[1], chunk):
-            rr = r[:, i:i + chunk]
-            c = (cn[:, None, :] - 2 * torch.bmm(rr, cb.transpose(1, 2))).argmin(-1)
-            cs[:, i:i + chunk] = c
-            r[:, i:i + chunk] = rr - torch.gather(cb, 1, c[..., None].expand(-1, -1, cb.shape[-1]))
-        codes.append(cs)
-    return codes
+# encode_stages (the kvtau greedy residual encoder) lives in specrq/vq/codec.py since restructure step 2a; re-exported.
+from specrq.vq.codec import encode_stages  # noqa: E402,F401
 
 
 if __name__ == "__main__":

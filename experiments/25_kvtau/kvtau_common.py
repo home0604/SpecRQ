@@ -101,39 +101,9 @@ def rope(x, cos, sin):
 
 
 # ---------------------------------------------------------------- KV quantizer
-def to_layout(x, layout):
-    """[..., 128] HF order -> layout order."""
-    if layout == "hf":
-        return x
-    return x.unflatten(-1, (2, 64)).transpose(-1, -2).flatten(-2)
-
-
-def from_layout(x, layout):
-    if layout == "hf":
-        return x
-    return x.unflatten(-1, (64, 2)).transpose(-1, -2).flatten(-2)
-
-
-@torch.no_grad()
-def encode_stages(r, cbs, chunk=1 << 16):
-    """r [H, N, d] fp32 residual (modified copy), cbs list of [H, C_s, d] fp32 -> codes list of [H, N] long."""
-    r = r.clone()
-    codes = []
-    for cb in cbs:
-        cn = (cb * cb).sum(-1)  # [H, C]
-        cs = torch.empty(r.shape[:2], dtype=torch.long, device=r.device)
-        for i in range(0, r.shape[1], chunk):
-            rr = r[:, i:i + chunk]
-            dist = cn[:, None, :] - 2 * torch.bmm(rr, cb.transpose(1, 2))
-            c = dist.argmin(-1)
-            cs[:, i:i + chunk] = c
-            r[:, i:i + chunk] = rr - torch.gather(cb, 1, c[..., None].expand(-1, -1, cb.shape[-1]))
-        codes.append(cs)
-    return codes
-
-
-def gather_cb(cb, c):
-    return torch.gather(cb, 1, c[..., None].expand(-1, -1, cb.shape[-1]))
+# The codec moved to specrq/vq (restructure step 2a, 2026-12-03); these names are re-exported unchanged.
+from specrq.vq.codec import encode_stages, gather_cb, quant_levels  # noqa: E402,F401
+from specrq.vq.layout import from_layout, to_layout  # noqa: E402,F401
 
 
 class KVQuant:
@@ -167,31 +137,9 @@ class KVQuant:
     @torch.no_grad()
     def quant(self, l, kv, x, levels):
         """x [B, T, H, 128] (pre-RoPE K or V, any float dtype) -> {level: recon same shape/dtype}; level <= S stages."""
-        B, T, H, D = x.shape
         d = self.d if self.d_layer is None else self.d_layer[l]
-        xf = x.float()
-        if self.mu is not None:
-            xf = (xf - self.mu[l][kv]) / self.sd[l][kv]
-        xl = to_layout(xf, self.layout).reshape(B * T, H, D // d, d)
-        if self.per_pos:
-            xl = xl.permute(1, 2, 0, 3).reshape(H * (D // d), B * T, d)
-        else:
-            xl = xl.permute(1, 0, 2, 3).reshape(H, -1, d)
-        nmax = max(levels)
-        codes = encode_stages(xl, self.cb[l][kv][:nmax])
-        out, acc = {}, torch.zeros_like(xl)
-        for s in range(nmax):
-            acc = acc + gather_cb(self.cb[l][kv][s], codes[s])
-            if s + 1 in levels:
-                if self.per_pos:
-                    y = acc.reshape(H, D // d, B * T, d).permute(2, 0, 1, 3).reshape(B, T, H, D)
-                else:
-                    y = acc.reshape(H, B * T, D // d, d).permute(1, 0, 2, 3).reshape(B, T, H, D)
-                y = from_layout(y, self.layout)
-                if self.mu is not None:
-                    y = y * self.sd[l][kv] + self.mu[l][kv]
-                out[s + 1] = y.to(x.dtype)
-        return out
+        mu, sd = (None, None) if self.mu is None else (self.mu[l][kv], self.sd[l][kv])
+        return quant_levels(x, self.cb[l][kv], d, self.layout, levels, mu, sd, self.per_pos)
 
 
 # ---------------------------------------------------------------- forward

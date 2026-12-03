@@ -37,6 +37,7 @@ results_accept = "${paths.data}/results_accept"        # tau / codebook / e2e re
 outroot = "${paths.results_accept}/magicvq"            # e2e_real.OUTROOT = mv_common.OUTROOT (lb_tau writes <outroot>/lb)
 e2e_real = "${paths.outroot}/e2e_real"                 # e2e run jsons and prompt files prompts_<task>_ctx<ctx>.json (e2e_real.OUT)
 prompts = "${paths.e2e_real}"
+tau_lb = "${paths.outroot}/lb"                         # lb_tau / mt_tau tau jsons (lb_tau out_dir; mt_tau writes into the dir it is given)
 cb_dir = "${paths.outroot}/cb"                         # KV codebooks (e2e_vqb.cb_path, rqd_train.CBDIR, l4.py real codebooks)
 cb_e2e = "${paths.cb_dir}/cb_d8K256x2_post_cn_e2enkl_w10.pt"   # e2e-trained d8 K256 x 2 post-RoPE codebook (pos_shift.CB, cb_quality.E2E_CB, bmu_tau selftests)
 kvtau = "${paths.results_accept}/kvtau"                # kvtau_common.OUTROOT

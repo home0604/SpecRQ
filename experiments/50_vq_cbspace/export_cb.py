@@ -24,13 +24,8 @@ import torch
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))  # repo root
 from specrq import paths as SP  # noqa: E402  (configs/defaults.toml [paths])
-
-
-def pg_expand(c, d, D=128):
-    """[H, g, K, d] group codebook -> [H * D / d, K, d] per-position codebook (group j repeated for its positions)."""
-    H, g, K, _ = c.shape
-    P = D // d
-    return c.repeat_interleave(P // g, dim=1).reshape(H * P, K, d)
+from specrq.vq.codec import pg_expand  # noqa: E402,F401  (moved from this file, restructure step 2a)
+from specrq.vq.format import p_dict  # noqa: E402
 
 
 def config_st(p, n):
@@ -111,26 +106,24 @@ def main():
         assert not set(per[0].get("pos_groups", {})) & {kc, vc}, (kc, vc, "combos of position-group configs: not supported")
         assert dk == dv and len(Kk) == len(Kv) == 1, (kc, vc)  # the tau quantizer (kvtau KVQuant) takes one d
         tag = f"km_k{kc.lower()}v{vc.lower()}{a.tag_suffix}"
-        st = {"d": dk, "sizes": [max(Kk[0], Kv[0])], "sizes_kv": [list(Kk), list(Kv)], "layout": "hf", "variant": "greedy",
-              "wmode": "bf16", "post_rope": True, "draft_levels": [1], "per_pos": False,
-              "cb": [[[p["cbs"][kc][0][0].half()], [p["cbs"][vc][1][0].half()]] for p in per],
-              "mu": [[torch.zeros_like(p["sd"][kv]).half() for kv in (0, 1)] for p in per],
-              "sd": [[p["sd"][kv].half() for kv in (0, 1)] for p in per],
-              "trained": {"tag": tag, "kind": f"kmeans+blockmean{per[0]['args'].get('nb', 128)} K {kc} / V {vc}",
-                          "precision": [pk, pv], "head_shared": [shk, shv], "args": per[0]["args"]}}
+        st = p_dict(dk, [max(Kk[0], Kv[0])], sizes_kv=[list(Kk), list(Kv)], draft_levels=[1], per_pos=False,
+                    cb=[[[p["cbs"][kc][0][0].half()], [p["cbs"][vc][1][0].half()]] for p in per],
+                    mu=[[torch.zeros_like(p["sd"][kv]).half() for kv in (0, 1)] for p in per],
+                    sd=[[p["sd"][kv].half() for kv in (0, 1)] for p in per],
+                    trained={"tag": tag, "kind": f"kmeans+blockmean{per[0]['args'].get('nb', 128)} K {kc} / V {vc}",
+                             "precision": [pk, pv], "head_shared": [shk, shv], "args": per[0]["args"]})
         path = f"{a.out}/cb_{tag}.pt"
         torch.save(st, path)
         print(path, "d", dk, "K", Kk, "V", Kv, "mean bits", (math.log2(Kk[0]) + math.log2(Kv[0])) / 2 / dk)
     for n in cfgs:
         d, Ks, prec, sh = per[0]["configs"][n]
         pieces = [config_st(p, n) for p in per]
-        st = {"d": d, "sizes": list(Ks), "layout": "hf", "variant": "greedy", "wmode": "bf16", "post_rope": True,
-              "draft_levels": list(range(1, len(Ks) + 1)), "per_pos": pieces[0][1],
-              "cb": [cb for cb, _ in pieces],
-              "mu": [[torch.zeros_like(p["sd"][kv]).half() for kv in (0, 1)] for p in per],
-              "sd": [[p["sd"][kv].half() for kv in (0, 1)] for p in per],
-              "trained": {"tag": f"km_{n.lower()}{a.tag_suffix}", "kind": f"kmeans+blockmean{per[0]['args'].get('nb', 128)}", "precision": prec, "head_shared": sh,
-                          "args": per[0]["args"]}}
+        st = p_dict(d, list(Ks), draft_levels=list(range(1, len(Ks) + 1)), per_pos=pieces[0][1],
+                    cb=[cb for cb, _ in pieces],
+                    mu=[[torch.zeros_like(p["sd"][kv]).half() for kv in (0, 1)] for p in per],
+                    sd=[[p["sd"][kv].half() for kv in (0, 1)] for p in per],
+                    trained={"tag": f"km_{n.lower()}{a.tag_suffix}", "kind": f"kmeans+blockmean{per[0]['args'].get('nb', 128)}",
+                             "precision": prec, "head_shared": sh, "args": per[0]["args"]})
         if per[0].get("pos_groups", {}).get(n):
             st["trained"]["pos_groups"] = per[0]["pos_groups"][n]
         path = f"{a.out}/cb_km_{n.lower()}{a.tag_suffix}.pt"  # lowercase: mv_common draft-name regex is [a-z0-9_]
