@@ -7,6 +7,8 @@ make(name, m, st, cb=None) builds a backend from a config name (the names of the
   vqpL<k>+r<R>                rq.RQDraft              old 'p'-format RQ draft (lut_rag / p3 / vqmma kernels)
   vqp<tag>b128kvL1+r<R>       vqb.VQB                 the reported d4 K256 block-mean VQ draft (vqgen_l4 kernel)
 register(cls) adds a backend class (cls.matches(name) -> bool, cls(name, m, st, cb=None)); later registrations win.
+Teacher-forced tau of a config: cls.reference_kv(name) -> its tau draft name / spec (specrq.tau.views resolves e2e
+names through it, so `lb_tau.py --drafts stream512 vqph4o4b128kvL1+r128` works without tau-specific code).
 Modules are imported on first use (kern / triton only when a backend is made).
 """
 from __future__ import annotations

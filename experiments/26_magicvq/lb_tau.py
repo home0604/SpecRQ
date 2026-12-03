@@ -3,6 +3,9 @@
 Same machinery as tau_eval.py (bf16 target, bf16 KV, target greedy trajectory, teacher-forced G-stream drafts, round
 walk); only the prompts differ (lb_tasks.py). Candidates whose target output is shorter than --min_gen tokens are
 skipped (logged) until --n samples are accepted. Resumable: completed samples in the .partial file are kept.
+Restructure step 2c (2026-12-03): the harness is specrq/tau (gen / tfpass / views / walk / multiturn); this file is the
+driver (same CLI, env, outputs). Draft names: specrq/tau/views.py (also e2e backend names, e.g. stream512 -> evict512).
+The pre-2c copy that the tau_eval-patching scripts (v13 / v15_mix / v16 / lutq_tau) still run: lb_tau_legacy.py.
 Usage: python experiments/26_magicvq/lb_tau.py --ctx 16384 --tasks gov_report syn_kv --n 20 --run v4a --drafts ...
 """
 import argparse
@@ -14,10 +17,14 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import tau_eval as TE  # noqa: E402
-from mv_common import MODEL, OUTROOT, SINKS, bits_of, draft_specs, kv_tokens_equiv, make_quant  # noqa: E402
+from mv_common import MODEL, OUTROOT, SINKS, bits_of, draft_specs, kv_tokens_equiv, make_quant  # noqa: E402,F401
 from lb_tasks import LB_TASKS, SYN_TASKS, lb_prompts, load_haystack_books, syn_prompts  # noqa: E402
 from specrq import paths as SP  # noqa: E402  (repo root on sys.path via mv_common; configs/defaults.toml [paths])
+from specrq.tau import gen as TG  # noqa: E402
+from specrq.tau import tfpass as TF  # noqa: E402
+from specrq.tau import views as TV  # noqa: E402
+from specrq.tau import walk as TW  # noqa: E402
+from specrq.tau.model import M  # noqa: E402
 
 
 def main():
@@ -49,15 +56,11 @@ def main():
     tok = AutoTokenizer.from_pretrained(MODEL)
     books = None
     model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.bfloat16, local_files_only=True).cuda().eval()
-    f = TE.M(model)
-    specs = draft_specs(a.drafts)
-    specs = {n: s for n, s in specs.items() if not (s["kind"] in ("evict", "snapkv", "topk") and s["budget"] >= a.ctx)}
-    TE.SNAP["maxb"] = max([s["budget"] for s in specs.values() if s["kind"] in ("snapkv", "hyb")], default=0)
-    kvqs = {}
-    for s in specs.values():
-        if s["kind"] in ("vq", "hyb") and s["fmt"] not in kvqs:
-            kvqs[s["fmt"]] = make_quant(s["fmt"])
-            kvqs[s["fmt"]].keep_first = 0 if (s["fmt"].startswith("cv") and s["fmt"].endswith("n")) else SINKS
+    f = M(model)
+    specs = TV.drop_full(draft_specs(a.drafts), a.ctx)
+    snap = TG.new_snap(TV.snap_budget(specs))
+    kvqs = TV.make_kvqs(specs, make_quant)
+    views = TV.views_for(specs, kvqs)
     maxT = a.ctx + a.gen + 8
     Kst = [torch.empty(maxT, f.Hkv, f.D, device="cuda", dtype=torch.bfloat16) for _ in range(f.nl)]
     Vst = [torch.empty(maxT, f.Hkv, f.D, device="cuda", dtype=torch.bfloat16) for _ in range(f.nl)]
@@ -67,7 +70,7 @@ def main():
     gammas = list(range(1, a.G + 1))
     if a.multiturn:
         import mt_tau
-        return mt_tau.run(a, f, tok, specs, kvqs, Kst, Vst, cs, out_dir, t0)
+        return mt_tau.run(a, f, tok, specs, kvqs, Kst, Vst, cs, out_dir, t0, snap=snap)
     for task in a.tasks:
         out_path = os.path.join(out_dir, f"tau_{a.run}_{task}_ctx{a.ctx}.json")
         if os.path.exists(out_path):
@@ -105,7 +108,7 @@ def main():
             t1 = time.time()
             ids = torch.tensor(c["ids"], device="cuda")
             P = ids.shape[0]
-            path = TE.prefill_and_generate(f, ids, a.gen, Kst, Vst, cs)
+            path = TG.prefill_and_generate(f, ids, a.gen, Kst, Vst, cs, snap)
             t2 = time.time()
             meta = {k: v for k, v in c.items() if k != "ids"}
             text = tok.decode(path, skip_special_tokens=True)
@@ -115,44 +118,25 @@ def main():
                 json.dump(res, open(out_path + ".partial", "w"))
                 continue
             full = torch.cat([ids, torch.tensor(path, device="cuda")])
-            TE.TIMES = {}
-            tgt, preds = TE.tf_pass(f, full, P, Kst, Vst, cs, specs, kvqs, a.G)
+            times = {}
+            tgt, preds = TF.tf_pass(f, full, P, Kst, Vst, cs, views, a.G, snap=snap, times=times)
             N = tgt.shape[0]
             pathn = torch.tensor(path[1:], device="cuda")
             if only is not None:
                 meta["same_text_as_" + a.only_run] = text == only[c["id"]]
             rec = {"set": task, "id": c["id"], "P": P, "gen": len(path), "N": N, "meta": meta, "text": text,
-                   "target_tf_vs_gen": (tgt == pathn).float().mean().item(), "group_s": TE.TIMES, "drafts": {}}
+                   "target_tf_vs_gen": (tgt == pathn).float().mean().item(), "group_s": times, "drafts": {}}
             for n, pr in preds.items():
-                mt = (pr == tgt[None])
-                matches = mt.tolist()
-                d = {"match_rate_step": mt.float().mean(1).tolist()}
-                if n in a.dump_matches:
-                    d["matches"] = [[int(x) for x in row] for row in matches]
-                for g in gammas:
-                    d[f"g{g}"] = TE.walk(matches, g, N)
-                rec["drafts"][n] = d
+                rec["drafts"][n] = TW.draft_stats(pr, tgt, gammas, N, n in a.dump_matches)
             res["per_prompt"].append(rec)
             torch.cuda.empty_cache()
             print(task, len(res["per_prompt"]), c["id"], P, len(path), f"gen {t2 - t1:.0f}s tf {time.time() - t2:.0f}s",
                   {n: round(d["g4"][0] / d["g4"][1], 2) for n, d in rec["drafts"].items()},
-                  f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB", {k: round(v) for k, v in TE.TIMES.items()},
+                  f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GiB", {k: round(v) for k, v in times.items()},
                   flush=True)
             json.dump(res, open(out_path + ".partial", "w"))
         per = res["per_prompt"]
-        agg = {"n_prompts": len(per), "n_skipped": len(res["skipped"]), "mean_P": sum(r["P"] for r in per) / max(1, len(per)),
-               "mean_N": sum(r["N"] for r in per) / max(1, len(per)), "drafts": {}}
-        if per:
-            agg["target_tf_vs_gen"] = sum(r["target_tf_vs_gen"] for r in per) / len(per)
-            for n in specs:
-                A = {"alpha_step": [sum(r["drafts"][n]["match_rate_step"][m] * r["N"] for r in per) / sum(r["N"] for r in per)
-                                    for m in range(a.G)]}
-                for g in gammas:
-                    toks = sum(r["drafts"][n][f"g{g}"][0] for r in per)
-                    its = sum(r["drafts"][n][f"g{g}"][1] for r in per)
-                    A[f"tau_g{g}"] = toks / its
-                    A[f"tau_g{g}_per_prompt"] = [r["drafts"][n][f"g{g}"][0] / r["drafts"][n][f"g{g}"][1] for r in per]
-                agg["drafts"][n] = A
+        agg = TW.agg_task(res, specs, gammas, a.G)
         res["agg"] = agg
         res["wall_s"] = time.time() - t0
         json.dump(res, open(out_path, "w"), indent=1)

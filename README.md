@@ -168,6 +168,7 @@ H200에서는 비트를 바꿔도 kernel 시간이 거의 같고, 4090에서는 
 | --- | --- |
 | `specrq/attn/` | **attention backend 인터페이스**와 구현 (bf16 전체, SnapKV / StreamingLLM, hybrid, VQ). 새 attention은 backend 클래스 하나를 등록하면 이름(`--configs <name>:<γ>`)으로 바로 실험할 수 있음. VQ kernel 소스는 `specrq/attn/csrc/` |
 | `specrq/specdec/` | attention과 무관한 spec-dec loop: model forward, AR / spec round, greedy 검증·수락, 집계(static / all_active), CUDA graph, 시간 측정 |
+| `specrq/tau/` | teacher-forced τ 측정 (단일 / multi-turn). draft 이름 → "draft가 보는 KV" 등록표. attention backend의 `reference_kv`를 통해 e2e backend 이름을 그대로 τ에 쓸 수 있음 |
 | `specrq/vq/` | VQ codec: 채널 순서, 표준편차·block 평균 정규화, encode / decode, codebook 파일 형식, layer별 배분 |
 | `specrq/paths.py`, `configs/` | 모든 경로와 실행 기본값(`defaults.toml`, `presets/`), 탐색 공간 정의(`search_space.toml` / `.md`), spec-dec 평가 규칙(`specdec_rules.md`) |
 | `specrq/space`, `specrq/eval` | 탐색 공간 로더·렌더러, 처리량 모델(fast)과 실측(real) 평가 |

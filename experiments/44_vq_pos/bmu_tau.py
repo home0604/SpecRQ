@@ -29,12 +29,16 @@ E11_PX="<tag>:<N>:<sides>:<mode> ..." (opt-in, e11px; precision emulation of the
     recent window keep the exact q), via a patched tau_eval.attend.
   ACC16 (f16 P . V accumulation) is not emulated. Draft names: vqph4o4b128kvcb8L1+r128 etc.
 Tasks: lb_tau task names, plus 'e2e:<name>' = prompts from <OUTROOT>/e2e_real/prompts_<name>_ctx<ctx>.json.
+Restructure step 2c (2026-12-03): BlockMuQuant, ClusQuant (kmeans), the e11px quantizers (fp8_cb, px_quantizer,
+PxBlockMuQuant, the cb8q8 attend) and KIVI post-RoPE moved to specrq/tau (quant.py, attend.py, views.py) and are
+re-exported here; patch() registers the env formats in the specrq.tau.views registry (no monkeypatching of mv_common /
+tau_eval any more) and keeps the 'e2e:<name>' task of lb_tasks.lb_prompts. The same names also resolve without E44_BMU
+through the e2e backend registry (vqp<tag>b128kvL1+r<R> -> specrq.attn.vqb.VQB.reference_kv).
 Usage: E44_BMU="e2enkl_w10:4096:K e2enkl_w10:4096:KV" V12_TAGS="e2enkl_w10" V12_WSRC="w4=<int4 dense safetensors>" \
        python experiments/44_vq_pos/bmu_tau.py lb_tau.py --ctx 131072 --tasks syn_quote --drafts \
        vqpe2enkl_w10L2+r128@w4 vqpe2enkl_w10b4096kL2+r128@w4 ...
        python experiments/44_vq_pos/bmu_tau.py --selftest   (CPU identity / round-trip checks)
 """
-import math
 import os
 import sys
 
@@ -45,342 +49,52 @@ MV = os.path.join(HERE, "..", "26_magicvq")
 sys.path.insert(0, MV)
 sys.path.append(os.path.abspath(os.path.join(HERE, "..", "..")))  # repo root
 from specrq import paths as SP  # noqa: E402  (configs/defaults.toml [paths])
+from specrq.tau import views as TV  # noqa: E402
 from specrq.vq.norm import block_means, block_sds  # noqa: E402,F401  (moved here from this file)
+# moved to specrq/tau (restructure step 2c, 2026-12-03); re-exported unchanged
+from specrq.tau.attend import PXQ, px_info  # noqa: E402,F401
+from specrq.tau.attend import attend_px as _attend_px  # noqa: E402,F401
+from specrq.tau.quant import BlockMuQuant, ClusQuant, PxBlockMuQuant, fp8_cb, kmeans, px_quantizer  # noqa: E402,F401
 
 
 # block_means / block_sds moved to specrq/vq/norm.py (restructure step 2a, 2026-12-03); re-exported unchanged.
 
 
-class BlockMuQuant:
-    """wraps a kvtau KVQuant ('p' format, chnorm): block means (and with sd=True block sds) replace the global
-    mean (and sd) of the channel standardisation on the chosen sides."""
-
-    def __init__(self, base, N, sides, sd=False):
-        self.base, self.N, self.sides, self.sd = base, N, set(sides), sd
-        assert base.mu is not None, "block-mean centering needs a chnorm codebook"
-
-    def __getattr__(self, k):
-        return getattr(self.base, k)
-
-    @property
-    def keep_first(self):
-        return self.base.keep_first
-
-    @keep_first.setter
-    def keep_first(self, v):  # lb_tau / tau_eval set kvqs[fmt].keep_first = SINKS: must reach the wrapped quantizer
-        self.base.keep_first = v
-
-    def quant_pos(self, l, kv, x, levels, p0):
-        if ("K" if kv == 0 else "V") not in self.sides:
-            return self.base.quant_pos(l, kv, x, levels, p0)
-        xf = x.float()
-        kf = self.base.keep_first
-        mb = block_means(xf, self.N, p0, kf)
-        mg = self.base.mu[l][kv]
-        if not self.sd:
-            out = self.base.quant_pos(l, kv, (xf - mb + mg).to(x.dtype), levels, p0)
-            # (x' - mg) / sd = (x - mb) / sd is what the codebook sees; decode y' = rec * sd + mg -> y = y' - mg + mb.
-            # keep_first rows of out are x' itself -> x' - mg + mb = x (exact sinks preserved).
-            return {lv: (y.float() - mg + mb).to(y.dtype) for lv, y in out.items()}
-        # block-normalised: x' = (x - mb) / sb * sg + mg, so the codebook sees (x - mb) / sb; y = (y' - mg) / sg * sb + mb.
-        # x' is kept fp32 here (a bf16 round trip of x' would add error the kernel does not have: it stores codes only).
-        sg = self.base.sd[l][kv]
-        sb = block_sds(xf, mb, self.N, p0, kf)
-        xp = (xf - mb) / sb * sg + mg
-        out = self.base.quant_pos(l, kv, xp, levels, p0)
-        res = {}
-        for lv, y in out.items():
-            yy = (y.float() - mg) / sg * sb + mb
-            yy[:, :max(kf - p0, 0)] = xf[:, :max(kf - p0, 0)]  # sinks exact
-            res[lv] = yy.to(x.dtype)
-        return res
-
-    def quant(self, l, kv, x, levels):
-        raise AssertionError("BlockMuQuant: in-round encode (R = 0 drafts) is not supported; use +r<R> drafts")
-
-
-def kmeans(X, K, iters=10, seed=0):
-    """X [N, D] fp32 (any device) -> centroids [K, D], assignment [N] (Lloyd, init = random distinct points, empty
-    clusters re-seeded with random points). N <= K: every point is its own centroid (exact)."""
-    N = X.shape[0]
-    if N <= K:
-        return X.clone(), torch.arange(N, device=X.device)
-    g = torch.Generator(device="cpu").manual_seed(seed)
-    C = X[torch.randperm(N, generator=g)[:K].to(X.device)].clone()
-
-    def assign(C):
-        cn = (C * C).sum(-1)
-        a = torch.empty(N, dtype=torch.long, device=X.device)
-        for i in range(0, N, 8192):
-            a[i:i + 8192] = (cn[None] - 2 * X[i:i + 8192] @ C.t()).argmin(-1)
-        return a
-    for _ in range(iters):
-        a = assign(C)
-        cnt = torch.bincount(a, minlength=K)
-        S = torch.zeros_like(C).index_add_(0, a, X)
-        C = S / cnt.clamp(min=1)[:, None].to(X.dtype)
-        empty = (cnt == 0).nonzero().flatten()
-        if empty.numel():
-            C[empty] = X[torch.randint(0, N, (empty.numel(),), generator=g).to(X.device)]
-    return C, assign(C)
-
-
-class ClusQuant:
-    """'cluster summary' draft context (format clus<K>): per (layer, kv-head) the post-RoPE K of positions >= keep_first
-    are k-means clustered into K clusters (fit on this sequence's own keys); every token's K is replaced by its centroid
-    and its V by the mean V of its cluster. Attention over the replaced tokens is EXACTLY the count-weighted attention
-    over K virtual tokens (key = centroid, value = cluster-mean V, logit bias log n_c), i.e. a draft whose attention
-    cost and memory equal a K-token SnapKV cache (no per-token work, independent of the context length) while every
-    token contributes to the summary. quant_pos(K) must precede quant_pos(V) of the same layer (tau_eval order).
-    Caveats of this fake-quant: clusters are fit once over all encoded positions (incl. the <= gen teacher-forced
-    tokens and the per-query exact window, which a real cache would add later / keep out); 10 Lloyd iterations."""
-
-    def __init__(self, K, iters=10):
-        self.K, self.iters, self.keep_first, self._a = K, iters, 0, {}
-        self.sizes, self.d, self.mu, self.S = [K], 128, None, 1
-
-    def bits_k(self):  # cluster id per token-head (log2 K / 128 per element); the K-entry summary is not counted
-        return math.log2(self.K) / 128
-
-    bits_v = bits_k
-
-    @torch.no_grad()
-    def quant_pos(self, l, kv, x, levels, p0):
-        assert x.shape[0] == 1 and p0 == 0, "clus: whole-context encode only"
-        xf = x[0].float()
-        T, H, D = xf.shape
-        n0 = min(self.keep_first, T)
-        y = xf.clone()
-        if kv == 0:
-            self._a[l] = []
-            for h in range(H):
-                C, a = kmeans(xf[n0:, h].contiguous(), self.K, self.iters, seed=1000 * l + h)
-                y[n0:, h] = C[a]
-                self._a[l].append(a)
-        else:
-            assert l in self._a and self._a[l][0].shape[0] == T - n0, "clus: V before K or length mismatch"
-            for h in range(H):
-                a = self._a[l][h]
-                cnt = torch.bincount(a, minlength=self.K).clamp(min=1)[:, None].float()
-                M = torch.zeros(self.K, D, device=xf.device).index_add_(0, a, xf[n0:, h]) / cnt
-                y[n0:, h] = M[a]
-            del self._a[l]
-        y = y.to(x.dtype)[None]
-        return {lv: y for lv in levels}
-
-    def cb_bytes(self):  # lb_tau kv_tokens_equiv: the K-entry summary (key centroid + mean value, bf16) = K tokens
-        import mv_common
-        return self.K * mv_common.BF16_TOKEN_BYTES
-
-    def quant(self, l, kv, x, levels):
-        raise AssertionError("ClusQuant: in-round encode (R = 0 drafts) is not supported; use +r<R> drafts")
-
-
 def patch_kivi_post():
-    """E44_KIVI_POST=1: KIVI drafts quantize POST-RoPE K (as KIVI and our kivi_attn kernel store it) instead of tau_eval's
-    pre-RoPE K. tf_pass calls kivi_fake(Kpre, b, 0, g) and then rotates the result; the replacement rotates Kpre with the
-    run's own RoPE table (captured from M.cos_sin), quantizes, and rotates back (exact inverse up to fp32 rounding), so
-    tf_pass's rotation yields the quantized post-RoPE K. V (kv = 1) unchanged."""
-    import tau_eval as TE
-    base_cs, base_kf, cap = TE.M.cos_sin, TE.kivi_fake, {}
-
-    def cos_sin(self, pos):
-        c, s = base_cs(self, pos)
-        if pos.numel() and int(pos[0]) == 0 and ("c" not in cap or c.shape[1] > cap["c"].shape[0]):
-            cap["c"], cap["s"] = c[0], s[0]
-        return c, s
-
-    def kivi_fake(x, bits, kv, group=128):
-        if kv != 0:
-            return base_kf(x, bits, kv, group)
-        T = x.shape[0]
-        c, s = cap["c"][:T], cap["s"][:T]
-        return TE.rp(base_kf(TE.rp(x, c, s), bits, kv, group), c, -s)
-    TE.M.cos_sin = cos_sin
-    TE.kivi_fake = kivi_fake  # tf_pass (also v12_w4's re-exec'd copy, which runs in TE.__dict__) resolves this global
+    """E44_KIVI_POST=1: KIVI drafts quantize POST-RoPE K (as KIVI and our kivi_attn kernel store it) instead of the
+    pre-RoPE K: specrq.tau.views.kivi_context rotates Kpre with the run's RoPE table, quantizes and rotates back (exact
+    inverse up to fp32 rounding), so the pass's rotation yields the quantized post-RoPE K. V unchanged."""
+    TV.OPTS["kivi_post"] = True
     print("[bmu] KIVI drafts quantize post-RoPE K", flush=True)
 
 
-PXQ = []  # cb8q8: (weakref to a VQ K context tensor, info) registered by PxBlockMuQuant.quant_pos
-
-
-def fp8_cb(cbs):
-    """list over stages of [H, C, d] fp32 -> e4m3-rounded copies, one power-of-two scale per head over all stages"""
-    am = torch.stack([c.abs().amax((1, 2)) for c in cbs]).amax(0).clamp(min=1e-30)
-    sc = torch.exp2(torch.ceil(torch.log2(am)) - 4)[:, None, None]
-    return [(c / sc).to(torch.float8_e4m3fn).float() * sc for c in cbs]
-
-
-def px_quantizer(q):
-    """KVQuant q -> decode with e4m3-rounded codebooks (q.cb8), encode with q.cb (KVQuant.quant = specrq.vq quant_levels,
-    with decode_cbs = q.cb8)"""
-    import types
-    sys.path.insert(0, os.path.join(MV, "..", "25_kvtau"))  # kept (sys.path side effect of the old import)
-    from specrq.vq.codec import quant_levels
-    q.cb8 = [[fp8_cb(q.cb[l][kv]) for kv in range(2)] for l in range(len(q.cb))]
-    q.cb8_err = [[float(sum(((a - b) ** 2).sum() for a, b in zip(q.cb8[l][kv], q.cb[l][kv])).sqrt() /
-                        sum((b ** 2).sum() for b in q.cb[l][kv]).sqrt()) for kv in range(2)] for l in range(len(q.cb))]
-
-    @torch.no_grad()
-    def quant(self, l, kv, x, levels):
-        # the only change to KVQuant.quant: decode with the e4m3 tables (encode with q.cb; d = self.d, no d_layer)
-        mu, sd = (None, None) if self.mu is None else (self.mu[l][kv], self.sd[l][kv])
-        return quant_levels(x, self.cb[l][kv], self.d, self.layout, levels, mu, sd, self.per_pos,
-                            decode_cbs=self.cb8[l][kv])
-    q.quant = types.MethodType(quant, q)
-    return q
-
-
-class PxBlockMuQuant(BlockMuQuant):
-    """cb8q8: BlockMuQuant + registration of the K context tensors (block means, sd) for the patched attend"""
-
-    def quant_pos(self, l, kv, x, levels, p0):
-        out = super().quant_pos(l, kv, x, levels, p0)
-        if kv == 0 and "K" in self.sides:
-            import weakref
-            assert p0 == 0 and x.shape[0] == 1 and not self.sd, "cb8q8: whole-context mean-only encode"
-            mb = block_means(x.float(), self.N, p0, self.base.keep_first)[0, ::self.N]  # [nb, H, D]
-            info = dict(mbt=mb.permute(1, 2, 0).contiguous(), N=self.N, kf=self.base.keep_first,
-                        sd=self.base.sd[l][0].float())
-            PXQ[:] = [e for e in PXQ if e[0]() is not None]
-            for y in out.values():
-                PXQ.append((weakref.ref(y), info))
-        return out
-
-
-def px_info(Kpart):
-    b = Kpart._base if Kpart._base is not None else Kpart
-    for wr, info in PXQ:
-        if wr() is b:
-            return info
-    return None
-
-
 def patch_px_attend():
-    """tau_eval.attend with the cb8q8 codebook-term q rounding on registered VQ context parts (else unchanged)"""
-    import tau_eval as TE
-    base_attend = TE.attend
-
-    def attend(q, parts, extra=None, qchunk=64):
-        infos = [px_info(p[0]) for p in parts]
-        if all(i is None for i in infos):
-            return base_attend(q, parts, extra, qchunk)
-        Nq, H, D = q.shape
-        Hkv = parts[0][0].shape[1]
-        Gq = H // Hkv
-        out = torch.empty_like(q)
-        if any(len(p) > 3 for p in parts):
-            qchunk = min(qchunk, 16)
-        Kt = [p[0].permute(1, 2, 0) for p in parts]
-        Vt = [p[1].permute(1, 0, 2) for p in parts]
-        hv = lambda x, n: x.view(n, Hkv, Gq, D).permute(1, 2, 0, 3).reshape(Hkv, Gq * n, D)  # noqa: E731
-        for i0 in range(0, Nq, qchunk):
-            i1 = min(Nq, i0 + qchunk)
-            n = i1 - i0
-            qq = hv(q[i0:i1], n)
-            ss = []
-            for part, kt, info in zip(parts, Kt, infos):
-                mf = part[2]
-                if info is None:
-                    s = torch.bmm(qq, kt).view(Hkv, Gq, n, -1)
-                else:
-                    sdh = info["sd"].repeat_interleave(Gq, 0)  # [H, D]
-                    u = q[i0:i1] * sdh
-                    sc = (u.abs().amax(-1, keepdim=True) / 448.0).clamp(min=1e-30)
-                    qt = (u / sc).to(torch.float8_e4m3fn).float() * sc / sdh
-                    qqt, dq = hv(qt, n), hv(q[i0:i1] - qt, n)
-                    Tk = kt.shape[-1]
-                    s = torch.bmm(qqt, kt)
-                    corr = torch.bmm(dq, info["mbt"]).repeat_interleave(info["N"], -1)[..., :Tk]
-                    kf = min(info["kf"], Tk)
-                    if kf:
-                        corr[..., :kf] = torch.bmm(dq, kt[..., :kf])  # exact sinks: q~ K + (q - q~) K = q K
-                    s = (s + corr).view(Hkv, Gq, n, -1)
-                s.masked_fill_(~mf(i0, i1)[None, None], float("-inf"))
-                if len(part) > 3 and part[3] < s.shape[-1]:
-                    thr = s.topk(part[3], -1).values[..., -1:]
-                    s.masked_fill_(s < thr, float("-inf"))
-                ss.append(s)
-            if extra is not None:
-                Ke, Ve, valid = extra
-                ke = Ke[:, i0:i1].permute(2, 1, 0, 3)
-                se = torch.einsum("hgnd,hnmd->hgnm", qq.view(Hkv, Gq, n, D), ke)
-                se.masked_fill_(~valid[:, i0:i1].t()[None, None], float("-inf"))
-                ss.append(se)
-            mx = torch.stack([s.amax(-1) for s in ss], -1).amax(-1, keepdim=True)
-            ps = [torch.exp(s - mx) for s in ss]
-            den = sum(p.sum(-1, keepdim=True) for p in ps)
-            o = 0
-            for p, vt in zip(ps[:len(parts)], Vt):
-                o = o + torch.bmm(p.view(Hkv, Gq * n, -1), vt).view(Hkv, Gq, n, D)
-            if extra is not None:
-                ve = Ve[:, i0:i1].permute(2, 1, 0, 3)
-                o = o + torch.einsum("hgnm,hnmd->hgnd", ps[-1], ve)
-            o = o / den
-            out[i0:i1] = o.permute(2, 0, 1, 3).reshape(n, H, D)
-        return out
-    TE.attend = attend
+    """cb8q8 (e11px): the tau pass uses specrq.tau.attend.attend_px when a draft reads a cb8q8 format (views.attend_for)"""
     print("[bmu] e11px: tau_eval.attend patched (cb8q8)", flush=True)
 
 
 def patch():
-    import mv_common
     reg = {}
     for item in os.environ.get("E44_BMU", "").split():
         tag, N, sides, *opt = item.split(":")
         assert sides in ("K", "V", "KV") and opt in ([], ["s"]), item
-        path = os.path.join(mv_common.OUTROOT, "cb", f"cb_d8K256x2_post_cn_{tag}.pt")
-        if not os.path.exists(path):  # C1 k-means codebooks of other shapes (experiments/50_vq_cbspace/export_cb.py)
-            path = os.path.join(mv_common.OUTROOT, "cb", f"cb_{tag}.pt")
-        assert os.path.exists(path), path
-        fmt = f"p{tag}b{int(N)}{sides.lower()}{'s' if opt else ''}"
-        mv_common.CB[fmt] = path
-        mv_common.POST.add(fmt)
+        fmt = TV.register_block(tag, int(N), sides, bool(opt))
         reg[fmt] = (int(N), sides, bool(opt))
     px = {}
     for item in os.environ.get("E11_PX", "").split():  # e11px precision emulation formats (opt-in)
         tag, N, sides, mode = item.split(":")
         assert sides in ("K", "V", "KV") and mode in ("cb8", "cb8q8"), item
-        path = os.path.join(mv_common.OUTROOT, "cb", f"cb_d8K256x2_post_cn_{tag}.pt")
-        if not os.path.exists(path):
-            path = os.path.join(mv_common.OUTROOT, "cb", f"cb_{tag}.pt")
-        assert os.path.exists(path), path
-        fmt = f"p{tag}b{int(N)}{sides.lower()}{mode}"
-        mv_common.CB[fmt] = path
-        mv_common.POST.add(fmt)
+        fmt = TV.register_px(tag, int(N), sides, mode)
         reg[fmt] = (int(N), sides, False)
         px[fmt] = mode
     clus = {}
     for k in os.environ.get("E44_CLUS", "").split():  # cluster-summary formats clus<K>
-        fmt = f"clus{int(k)}"
-        mv_common.POST.add(fmt)
-        clus[fmt] = int(k)
-    base_make = mv_common.make_quant
-
-    def make_quant(fmt):
-        if fmt in clus:
-            return ClusQuant(clus[fmt])
-        q = base_make(fmt)
-        if fmt in px:
-            q = px_quantizer(q)
-            print(f"[bmu] e11px {fmt}: e4m3 decode codebook, rel rms error per (layer, side) "
-                  f"min {min(min(e) for e in q.cb8_err):.4f} max {max(max(e) for e in q.cb8_err):.4f}", flush=True)
-            return (PxBlockMuQuant if px[fmt] == "cb8q8" else BlockMuQuant)(q, *reg[fmt])
-        return BlockMuQuant(q, *reg[fmt]) if fmt in reg else q
-    mv_common.make_quant = make_quant  # before lb_tau / tau_eval do 'from mv_common import make_quant'
-    base_specs = mv_common.draft_specs
-
-    def draft_specs(names):
-        out = base_specs(names)
-        for n, s in out.items():
-            if s.get("fmt") in reg or s.get("fmt") in clus:  # hyb keeps in-round tokens bf16 too (never calls quant())
-                assert (s["kind"] == "vq" and s["R"] > 0) or s["kind"] == "hyb", (n, "block-mean / cluster formats need an exact recent window +r<R> (or hyb)")
-        return out
-    mv_common.draft_specs = draft_specs
+        clus[TV.register_clus(int(k))] = int(k)
     # task 'e2e:<name>' = the e2e_real prompt file <OUTROOT>/e2e_real/prompts_<name>_ctx<ctx>.json (same prompts as the
     # H200 e2e runs: syn_quote / pg19 / ruler_* at 131072, which the lb_tasks haystack builder cannot produce)
     import json
     import lb_tasks
+    import mv_common
     base_lb = lb_tasks.lb_prompts
 
     def lb_prompts(tok, task, ctx, n_cand, min_frac):

@@ -526,6 +526,16 @@ class VQB(AttentionBackend):
                 "sink_idx": tbytes(self.sinks, self.nsinks, self.lo),
                 "state": tbytes(self.cend0, self.cend, self.blo0, self.blo, self.bhi)}
 
+    @classmethod
+    def reference_kv(cls, name):
+        """the same tau name, with its block-mean format p<tag>b128kv registered (= E44_BMU '<tag>:128:KV'); tau / e2e
+        difference: module doc 'vs tau'"""
+        from specrq.tau import views as TV
+        tag = name[3:name.index("b128kvL1+r")]
+        if f"p{tag}b128kv" not in TV.BLOCK:
+            TV.register_block(tag, 128, "KV")
+        return name
+
     def describe(self):
         r = {"name": self.name, "kind": self.kind, "window": "0 (sinks / window read from the target bf16 cache)"}
         if hasattr(self, "codes"):

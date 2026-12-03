@@ -24,7 +24,11 @@ Backend methods (the loop's timing phase in brackets):
   free()                    drop the draft structures (the loop builds one backend per config)
   memory_bytes()            {component: bytes} of the draft structures (the target cache is not counted)
   describe()                small dict: name, kind and notes (e.g. where the window is read from)
-  reference_kv(...)         what the draft attends to, for teacher-forced tau (restructure step 2c; not yet)
+  reference_kv(name)        classmethod, the teacher-forced tau hook (restructure step 2c): the tau draft name (or a
+                            spec dict of a kind registered in specrq.tau.views) whose view is what this config's
+                            draft attends to; specrq.tau.views.draft_specs resolves e2e config names through it.
+                            None = no tau view. Differences between the tau view and the e2e kernel are documented
+                            on the backend (e.g. vqb 'vs tau', select stream vs evict).
 
 Steps keep the attribute names of the former e2e_real.Attn (m, st, M, m0, d, qpos, blo, bhi, vhi, out, plan, spt,
 ws, fi): the opt-in FlashInfer path (experiments/39_fi_e2e) and e2e_fuse read them. `fi` is that path's handler,
@@ -110,5 +114,7 @@ class AttentionBackend:
     def describe(self):
         return {"name": self.name, "kind": self.kind}
 
-    def reference_kv(self, layer, K, V, positions):
-        raise NotImplementedError("reference_kv (teacher-forced tau hook) is restructure step 2c")
+    @classmethod
+    def reference_kv(cls, name):
+        """tau view of config `name`: a tau draft name (specrq/tau/views.py grammar) or a spec dict, None = none"""
+        return None

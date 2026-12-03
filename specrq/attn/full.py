@@ -54,3 +54,7 @@ class FullAttention(AttentionBackend):
 
     def describe(self):
         return {"name": self.name, "kind": self.kind, "window": "all positions, bf16 target cache"}
+
+    @classmethod
+    def reference_kv(cls, name):
+        return "exact"

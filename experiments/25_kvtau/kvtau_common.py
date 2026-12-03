@@ -93,11 +93,8 @@ def _dense_forward(self, x):
     return F.linear(x, self._kvtau_w2, self.bias)
 
 
-def rope(x, cos, sin):
-    """x [B, T, H, D]; cos/sin [B, T, D] (HF rotate-half convention)."""
-    c, s = cos[:, :, None, :], sin[:, :, None, :]
-    x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2:]
-    return x * c + torch.cat((-x2, x1), -1) * s
+# rope and KVQuant moved to specrq/tau (model.py, quant.py; restructure step 2c, 2026-12-03); re-exported unchanged.
+from specrq.tau.model import rope  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------- KV quantizer
@@ -106,40 +103,7 @@ from specrq.vq.codec import encode_stages, gather_cb, quant_levels  # noqa: E402
 from specrq.vq.layout import from_layout, to_layout  # noqa: E402,F401
 
 
-class KVQuant:
-    """cb[l][kv] = list over stages of fp32 [H, C_s, d] on device."""
-
-    def __init__(self, path, dev="cuda:0"):
-        st = torch.load(path)
-        self.d, self.layout, self.sizes = st["d"], st["layout"], st["sizes"]
-        self.per_pos = bool(st.get("per_pos", False))
-        self.cb = [[[c.to(dev).float() for c in st["cb"][l][kv]] for kv in range(2)] for l in range(len(st["cb"]))]
-        self.S = len(self.sizes)
-        self.meta = {k: v for k, v in st.items() if k != "cb"}
-        self.mu = self.sd = None
-        if st.get("mu") is not None:  # static per-channel standardization (calib_kv.py --chnorm)
-            self.mu = [[t.to(dev).float() for t in x] for x in st["mu"]]
-            self.sd = [[t.to(dev).float() for t in x] for x in st["sd"]]
-        self.keep_first = 0  # positions < keep_first stay bf16 (attention-sink option; 0 = quantize every token)
-        # opt-in (12-01 per-layer allocation, experiments/50_vq_cbspace/mix_cb.py): st["d_layer"] = sub-vector length per
-        # layer (codebooks of different d per layer); absent = st["d"] for every layer (default path unchanged)
-        self.d_layer = st.get("d_layer")
-
-    def quant_pos(self, l, kv, x, levels, p0):
-        """quant() with the keep_first exception; x [B, T, H, D] covers absolute positions p0 .. p0 + T - 1."""
-        out = self.quant(l, kv, x, levels)
-        n = min(self.keep_first - p0, x.shape[1])
-        if n > 0:
-            for lv in out:
-                out[lv][:, :n] = x[:, :n]
-        return out
-
-    @torch.no_grad()
-    def quant(self, l, kv, x, levels):
-        """x [B, T, H, 128] (pre-RoPE K or V, any float dtype) -> {level: recon same shape/dtype}; level <= S stages."""
-        d = self.d if self.d_layer is None else self.d_layer[l]
-        mu, sd = (None, None) if self.mu is None else (self.mu[l][kv], self.sd[l][kv])
-        return quant_levels(x, self.cb[l][kv], d, self.layout, levels, mu, sd, self.per_pos)
+from specrq.tau.quant import KVQuant  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------- forward

@@ -5,6 +5,8 @@ e2e_real.Draft / Attn):
              [P - 32, qpos] straight from the target cache (no copy).
   stream<W>  StreamingLLM-W (MagicDec): 16 sinks + the last W - 16 prompt tokens, then the growing window.
 Both have kind 'snapkv' (the FlashInfer path keys on it). The hybrid draft (hyb..) extends Selection in rq.py.
+tau views (reference_kv): snapkv<W> = tau snapkv<W>; stream<W> -> tau evict<W>, whose window slides (16 sinks + the last
+W - 16 positions before each query) where stream<W> keeps [P - W + 16, P) and appends the generated tokens.
 """
 from __future__ import annotations
 
@@ -128,3 +130,9 @@ class Selection(AttentionBackend):
     def describe(self):
         return {"name": self.name, "kind": self.kind,
                 "window": "0 (selected tokens / window read from the target bf16 cache)"}
+
+    @classmethod
+    def reference_kv(cls, name):
+        """snapkv<W> -> tau snapkv<W> (same set and window); stream<W> -> tau evict<W>: tau slides the window (16 sinks +
+        the last W - 16 positions before each query), this backend keeps [P - W + 16, P) and appends every generated token"""
+        return name if name.startswith("snapkv") else "evict" + name[6:]

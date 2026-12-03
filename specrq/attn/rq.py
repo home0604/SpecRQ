@@ -143,6 +143,13 @@ class Hybrid(Selection):
         return {"name": self.name, "kind": self.kind,
                 "window": "0 (selected tokens / window read from the target bf16 cache)"}
 
+    @classmethod
+    def reference_kv(cls, name):
+        """hyb<W>p[L<k>] -> tau hyb<W>pL<k> (k default 2; tau's 'p' = the greedy 'p'-format file of specrq.tau.views.CB,
+        the e2e driver's codebook comes from its --cb option)"""
+        W = int(name[3:].split("p")[0])
+        return f"hyb{W}pL{int(name.split('L')[-1]) if 'L' in name else 2}"
+
 
 class RQDraft(AttentionBackend):
     kind = "rq"
@@ -201,3 +208,9 @@ class RQDraft(AttentionBackend):
 
     def describe(self):
         return {"name": self.name, "kind": self.kind, "window": "0 (sinks / window read from the target bf16 cache)"}
+
+    @classmethod
+    def reference_kv(cls, name):
+        """vqpL<k>+r<R> -> the same tau name (format 'p' = the greedy 'p'-format file of specrq.tau.views.CB; the e2e
+        driver's codebook comes from its --cb option): VQ for positions <= i - R, bf16 sinks and window in both"""
+        return name
