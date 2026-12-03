@@ -1,0 +1,462 @@
+# SpecRQ E11 search space: the single place that says which axes exist, what was searched, and what is decided.
+# User request 2026-12-01: "탐색 공간 config도 별도 toml이나 md 파일로 관리 ... 거기만 봐도 알 수 있게".
+#
+# Rules
+# - Edit this file whenever an axis is added, searched, decided, parked or rejected.
+#   Then regenerate the readable view: python3 tools/space_md.py  (writes configs/search_space.md; --check verifies it).
+# - status: fixed | searched | screened | running | open | parked | rejected
+#     fixed     decided, not searched now (value = the decision)
+#     searched  measured over the listed values; result in `finding`
+#     screened  proxy only (attention error / static cost); τ or kernel time not measured yet
+#     running   a job is measuring it now (`job`)
+#     open      in the space, not measured yet
+#     parked    user said later
+#     rejected  measured or decided out; keep the reason, do not re-pitch
+# - resource: which hardware resource or quality term the axis moves (smem, regs, issue, dram, hbm, tau).
+# - evidence: repo paths (results/..., experiments/...), anomaly ids (A..), commits.
+# - Values are what was searched or is allowed, not every possible value.
+# - Structure: [composition.*] = how layer choices combine (uniform / independent / joint, pick one per run);
+#   [layer.codebook.*] and [layer.kernel.*] = the space of one transformer block. Results must say which composition mode they used.
+
+[meta]
+updated = "2026-12-01"
+scope = "E11: KV-VQ self-speculative decoding at long context; Llama-3.1-8B-Instruct; H200 = issue-bound contrast, RTX 4090 TP4 = main platform for the codebook axes (user 2026-12-01)"
+budget = "mean code bits per element over K and V (block-mean side info +0.125 bit at N = 128, reported separately)"
+selection_rule = "an axis earns a place only if, at the same bits, it moves tau and hardware cost in opposite directions (results/E11/degeneracy.md: 'fix bits, take the cheapest structure' regret 0.1 % mean)"
+
+# ---------------------------------------------------------------- fixed system choices
+[fixed.model]
+value = "Llama-3.1-8B-Instruct (GQA, 8 KV heads), rev 0e9e39f"
+note = "user 2026-12-01: our method stays on Llama-3.1; MHA only for the QuantSpec reproduction"
+
+[fixed.target]
+value = "bf16 weights and bf16 KV (exact target)"
+
+[fixed.draft_weights]
+value = "Marlin INT4 g128 sym (GPTQ, pile_val 128 x 2048), tile (64,256) on the H200"
+evidence = ["A10", "A11", "/data/lsh/ckpts/weightvq/llama31_8b/int4_marlin_gptq_g128_pile128x2048"]
+note = "user 2026-12-01: weight side fixed at Marlin 4-bit for now (see parked.weight_side)"
+
+[fixed.kv_layout]
+value = "post-RoPE K and V, per-(head, channel) sd normalisation, exact sinks 16, bf16 recent window 128"
+
+[fixed.decoding]
+value = "greedy, exact verification; tau from teacher-forced lb_tau (n 4, G 10, gen 256)"
+
+# ---------------------------------------------------------------- workload axes (not chosen, measured over)
+[workload.ctx]
+values = [32768, 65536, 131072]
+[workload.batch]
+values = [1, 2, 4, 8, 16, 24]
+note = "B16 / B24 only in the PG-19 MagicDec comparison"
+[workload.gamma]
+values = [3, 4, 6, 10]
+[workload.gpu]
+values = ["H200 (sm_90, issue-bound VQ kernel)", "RTX 4090 (sm_89, DRAM-bound)", "RTX 4090 TP4 (per-GPU Hkv 2, 32k B8-16; E7 v15 ran 32k B15 e2e)"]
+note = "user 2026-12-01: codebook choice barely moves H200 throughput (kernel 147-153 us across d4 K256 / K128 / K64 / d8 1-stage at 128k B4), so the finer-grained codebook work moves to the 4090 TP4 regime; H200 stays as the contrast"
+[workload.tasks]
+values = ["e44km 7 cells: 128k syn_quote / pg19 / ruler_niah_multikey_3 / ruler_qa_1 / ruler_cwe, 32k syn_quote / ruler_niah_multikey_3",
+          "e44bench public cells", "SCBench multi-turn", "LB-Cite gov_report 32k (e2e)", "PG-19 32k (e2e, MagicDec setting)"]
+
+# ---------------------------------------------------------------- composition: how layer configs combine (top level)
+# The space has two levels (user 2026-12-01):
+#   layer       = the space of ONE transformer block's draft attention (codebook per side + kernel schedule), evaluated by
+#                 t_layer(config, workload) and e_layer(config) (attention-output error) or tau when measured;
+#   composition = how the 32 layer choices combine into a model. A run picks one mode; each mode states its assumptions.
+[composition]
+default = "uniform"
+note = "all decisions so far are 'uniform'; switch modes only on purpose and record which mode a result used"
+non_additive_terms = ["tau is a function of all layers' errors together (error propagation; proxy sum of layer errors)",
+                      "cross-layer kernel effects: fusion / persistent kernels across layers, L2 carry-over of tables or codes, launch gaps",
+                      "global budgets: total KV bytes in HBM, number of compiled kernel variants"]
+
+[composition.uniform]
+desc = "one (template, schedule) for every layer"
+status = "searched"
+assumes = "layers are alike enough that one config is near-optimal; all 32 layers have the same shapes, so per-layer schedules only differ if templates differ"
+search = "|layer space|; tau measured directly on the uniform draft"
+evidence = ["results/E11/degeneracy.md", "results/E11/c1l4/l4px.md"]
+
+[composition.independent]
+desc = "per-layer configs, chosen under the separability assumption"
+status = "screened"
+assumes = "time additive over layers (kernels run in sequence); quality proxy additive (sum of per-layer attention errors) and mapped to tau by the fitted curve; no cross-layer kernel effects"
+search = "multiple-choice knapsack / DP over layers under a total-time budget; the chosen mix must then be confirmed by a measured tau"
+finding = "error-proxy DP: gains only between the P0 and P12 costs; above the P12 cost < 0.5 %. Layer 0 is the outlier (P12 error 1.83x R2), so heterogeneity exists. tau (2026-12-01/02, H200, 7 cells): P12 / P0 per-layer mixes by the proxy gain ranking: top-16 (1.5 bit) beats every uniform 1.5-bit config in 6 / 7 cells and is within 0.05-0.42 of P12 (A61); knee at k 8-12 P12 layers (1.25-1.375 bit); upgrading the cheap layers P0 -> P1 buys nothing (mixD). Modeled throughput: H200 best k = 32 (cost flat); 4090 TP4 32k B16 (rough) best k 16-24 on syn_quote, +3-4 % [I]"
+evidence = ["results/E10/vq_cbspace/quality_km32.md", "results/E7/llama8b_magicvq_v15_e2e.md (4090 TP4 32k B15, measured e2e: 1 stage 1.61x AR, 2 stage 1.96x, layers 2-17 at 2 stages 2.00x; old nested RQ format)", "results/E11/cb_fine/tau_e44mix.md", "results/E11/cb_fine/tau_e44mixd.md", "results/E11/cb_fine/tau_e44topk.md", "results/E11/cb_fine/topk_tput.md"]
+check = "validate separability before trusting it: (1) tau of a mixed draft vs the proxy prediction; (2) sum of per-layer kernel times vs the measured step"
+
+[composition.joint]
+desc = "inter-layer co-optimisation: per-layer configs searched together with the non-additive terms"
+status = "open"
+assumes = "none beyond the measurement; tau measured on candidate mixes; kernel cost measured with the cross-layer effect in place (e.g. a fused / persistent multi-layer kernel)"
+search = "guided (seeded from the independent solution), because the space is |layer space|^32"
+note = "needed only if the independent-mode checks fail or a cross-layer kernel feature is added"
+
+# ---------------------------------------------------------------- layer: codebook axes (one transformer block, per side K / V)
+[layer.codebook.d]
+desc = "sub-vector dimension"
+values = [4, 8, 16]
+status = "searched"
+resource = ["issue (gathers per element = S / d)", "tau"]
+finding = "at 2 bit, d4 K256 1-stage beats d8 K256x2 (R2) on both error (30 / 32 layers) and kernel time (197.5 vs 269 us, L2); larger d needs K = 2^(b d) or more stages"
+evidence = ["results/E10/vq_cbspace/quality_km32.md", "results/E10/vq_cbspace/l2.md"]
+
+[layer.codebook.K]
+desc = "entries per stage table"
+values = [16, 64, 128, 256, 512, 1024, 4096]
+status = "searched"
+resource = ["smem (table x replicas)", "issue (codes > 8 bit need extra unpack)", "tau"]
+finding = "the L4 kernel supports K <= 256 (8-bit codes); K 512 / 1024 measured for tau only (e44kh) and in the error screen"
+evidence = ["results/E10/vq_cbspace/quality_km32.md", "results/E11/degeneracy.md"]
+
+[layer.codebook.stages]
+desc = "residual stages S"
+values = [1, 2, 3]
+status = "searched"
+resource = ["issue (gathers x S)", "smem", "tau"]
+finding = "1-stage d4 dominates multi-stage at the same bits up to 2 bit; R3 best only at 3 bit"
+evidence = ["results/E10/vq_cbspace/quality_km32.md"]
+
+[layer.codebook.precision]
+desc = "table entry precision"
+values = ["fp16", "fp8 e4m3 (CB8)"]
+status = "searched"
+resource = ["smem (half the bytes)", "issue (fp8 -> fp16 conversion)", "tau"]
+finding = "H200: CB8 +15 % time from conversion instructions; freeing smem / registers gives no occupancy gain (A45). fp16 kept"
+evidence = ["results/E11/c1l4/l4px.md", "A45"]
+
+[layer.codebook.sharing_group]
+desc = "kv-heads per table g (one table shared by g heads)"
+values = [1, 2, 4, 8]
+status = "screened"
+resource = ["smem (only when a block serves H_b > 1 heads)", "tau"]
+finding = "tau (e44ax, k-means): p12 g8 within -0.17..+0.28 tau_g6 of per-head p12 (>= 0 in 5 / 7 cells), no loss despite the +6.6 % attention-error screen (A56); the L3 kernel was no faster with a shared table (H_b 2 shared 205.7 vs H_b 1 206.4 us), so neutral on the current kernel. Possible use: a shared K1024 table at H_b 4 = 2.5 bit in the smem of four K256 tables (+25 % DRAM bytes)"
+evidence = ["results/E11/cb_axes/tau_e44ax.md", "results/E11/cb_axes/quality.md", "results/E10/vq_cbspace/l3.md", "A56"]
+
+[layer.codebook.kv_split]
+desc = "different (d, K) for K and V at the same mean bits"
+values = ["K d4 K512 / V d4 K128 (2.0)", "K d4 K1024 / V d4 K64 (2.0)", "K d4 K256 / V d8 K256 (1.5)", "V-heavy mirrors"]
+status = "screened"
+resource = ["tau", "smem (tables 1.25-2.1x)", "issue (9 / 10-bit codes)", "AG2 interleave breaks"]
+finding = "tau measured (e44ax, k-means, 7 cells): at 2.0 bit K1024 / V64 >= p12 in 7 / 7 cells (dtau_g6 +0.07..+0.83), K512 / V128 in 6 / 7; both about level with p15 (2.25 bit); gain concentrated in retrieval (niah_mk3 128k +0.62 / +0.83), elsewhere <= 0.24 (A56). Kernel cost not measured (static only): tau prefers K-heavy, smem and issue prefer symmetric -> candidate non-degenerate axis"
+evidence = ["results/E11/cb_axes/tau_e44ax.md", "results/E11/cb_axes/README.md", "results/E11/cb_axes/quality.md", "commit 4a05939"]
+next = "if tau confirms: opt-in kernel axis in vqgen_l4 (per-side table shape, 9 / 10-bit codes as a byte plane + high-bit plane), then re-run the degeneracy regret"
+
+[layer.codebook.stage_mix]
+desc = "a different (d, K) per residual stage, e.g. stage 1 d8 K256 + stage 2 d4 K16, so the bits move in 0.125-bit steps"
+values = ["d8 K256 + d4 K16 (2.0)", "d8 K256 + d8 K16 (1.5)", "d4 K256 + d8 K16 (2.5)"]
+status = "open"
+resource = ["tau", "smem (one table per stage)", "issue (gathers per stage)", "DRAM bytes (only with packed code storage)"]
+note = "user 2026-12-01: '더 finer grained로 가보자'; tau screen first (cb_quality / e44 tau), then kernel support"
+
+[layer.codebook.channel_groups]
+desc = "channel groups of a head with their own (d, K): e.g. the K outlier channels (low RoPE frequencies) finer, the rest coarser"
+values = ["outlier group d2 / d4, rest d8", "two groups by per-channel variance"]
+status = "open"
+resource = ["tau (K outlier structure)", "code layout (irregular sub-vectors)", "smem (one table per group)", "issue"]
+note = "largest kernel change of the finer-grained candidates; screen tau before any kernel work"
+
+[layer.codebook.position_groups]
+desc = "codebooks per group of sub-vector positions within a kv-head (1 = shared, as now; D / d = per position, CQ / VQ-LLM style); K and V or K only"
+values = ["1", "4", "8 / 16", "per position (32 for d4)", "K only"]
+status = "screened"
+resource = ["tau", "smem (table x groups: per-position d4 K256 = 64 KB per kv-head per side)"]
+finding = "proxy -12..-15 % at the same bits (80 % from K), but no lower-bit grouped config reaches the best shared config one step up; tau (e44pg): P12pgK32 vs its matched baseline -0.30..+0.32 at gamma 6 = within the k-means sample-stream noise (up to 0.22, A62); P0pg16 +0.2 over P0, still below P1. Not a tau lever; would only add smem pressure"
+evidence = ["results/E11/cb_fine/pg_quality.md", "results/E11/cb_fine/tau_e44pg.md", "A62"]
+
+[layer.codebook.code_storage]
+desc = "how the codes are stored and read: byte-aligned (now), packed 6 / 7-bit, byte + high-bit plane for 9 / 10-bit codes, full bit planes"
+values = ["byte-aligned 8-bit", "packed 6 / 7-bit", "byte + high-bit plane (9 / 10-bit)", "bit planes"]
+status = "open"
+resource = ["DRAM / HBM bytes (code reads)", "HBM capacity (code copy limits the batch)", "issue (unpack: +1-2 ops per code)", "AG2 address trick needs byte codes"]
+finding = "byte-aligned codes make d4 K64 / K128 / K256 cost the same bytes and instructions (H200 152.8 / 150.5 / 151.0 us at 128k B4), so K does not move kernel cost. Upper bound of packing = the code-load share: H200 16 % (instruction-bound), 4090 52 % at Hkv 8 (DRAM-bound)"
+evidence = ["results/E11/c1l5/full_v1.md", "results/E11/c1l4/ax4090/l4ax_4090.md"]
+next = "4090 TP4 shape measured (results/E11/tp4_4090): time follows stored bytes (P0 0.61x of d4 at 32k B16), but packing K64 / K128 saves at most 4.5-8.9 us (code loads are 25-43 % and the no-load floor is 2/3 of the DRAM floor), so bytes are cut through d / stages / per-layer allocation rather than packing; packing stays needed only for 9 / 10-bit kv_split codes"
+
+[layer.codebook.d_at_low_bits]
+desc = "sub-vector dimension at a fixed low bit rate (d4 vs d8 at 1.0 / 1.25 bit)"
+values = ["1.0: d4 K16 vs d8 K256", "1.25: d4 K32 vs d8 K1024"]
+status = "screened"
+resource = ["tau", "table size (K grows as 2^(bits x d))", "K-LUT size (results/E11/klut_static_d.md)"]
+finding = "tau (e44q): d8 >= d4 in every cell at 1.0 and 1.25 bit (+0.03..+0.69 at gamma 6), the reverse of 2.0 bit where d4 K256 beats d8 2-stage; inside a per-layer mix the cheap layers' d8 K256 -> K1024 upgrade buys nothing (mixD)"
+evidence = ["results/E11/cb_fine/tau_e44q.md", "results/E11/cb_fine/tau_e44mixd.md"]
+
+[layer.codebook.d_per_side]
+desc = "sub-vector dimension chosen per side (e.g. K d4, V d8)"
+values = ["K d4 / V d8"]
+status = "screened"
+resource = ["issue (V gathers halve)", "tau"]
+finding = "K d4 K256 / V d8 K256 (1.5 bit) -15 % error vs symmetric d4 K64; part of kv_split; needs the same kernel extension"
+evidence = ["results/E11/cb_axes/quality.md"]
+
+[layer.codebook.block_mean_N]
+desc = "block-mean block size (tokens)"
+values = [128]
+status = "open"
+resource = ["tau", "side-info bytes (32 / N bit per element)", "smem / issue for the mean term"]
+finding = "N = 128 is the main setting; N is a declared co-search axis (decision 2026-11-29)"
+evidence = ["results/E7/vq_pos/bmu_tau_h200.md"]
+
+[layer.codebook.training]
+desc = "how the table is trained"
+values = ["k-means + block mean", "trained O4 (h4o4)", "post-hoc correction of k-means (exp 62)"]
+status = "searched"
+resource = ["tau"]
+finding = "main draft uses the trained d4 K256 O4 codebook (h4o4)"
+evidence = ["results/E11/h4_tau", "results/E11/SUMMARY.md"]
+
+# ---------------------------------------------------------------- layer: kernel schedule axes (vqgen_l4, searched per template / workload)
+[layer.kernel]
+current_best_h200 = "d4 K256, 128k B4: NW16 STG2 SUB2 R16 MB128 LZ JS TF QP RS E0a ACC16 AG2 = 154.3 us/layer (from 227 tuned R2)"
+evidence = ["results/E11/c1l4/l4px.md", "experiments/50_vq_cbspace/SEARCH_SPACE.md"]
+binding_resource = "H200 L2: smem + regs -> L4: register file -> AG2 / px: instruction issue; RTX 4090: DRAM; large B: HBM"
+
+[layer.kernel.skeleton]
+desc = "dataflow skeleton: split-K over the context + 1-pass online softmax (running max / sum / rescale) + warp and split partial combine (FlashDecoding style); per tile: code unpack -> K gather -> QK mma -> softmax -> V gather -> P.V; codes streamed once, tables in smem, decoded K / V never written"
+values = ["1-pass FlashDecoding"]
+status = "fixed"
+finding = "all kernel search so far varied parameters and implementation elements on this one skeleton (user 2026-12-01: extend step by step later)"
+evidence = ["experiments/50_vq_cbspace/csrc/vqgen_l4.cuh", "/data/lsh/temp/deck/E11_meeting_20261201_v4.pptx slides 7-8"]
+[layer.kernel.pass_count]
+desc = "passes over the codes: 1-pass online softmax / 2-pass (exact max and sum first, no rescale) / 3-pass"
+values = ["1-pass", "2-pass", "3-pass"]
+status = "open"
+resource = ["issue (rescale removed vs codes re-read)", "dram (code re-read is cheap: codes 8x smaller than bf16 K / V)"]
+finding = "[I] the '1-pass is best' intuition rests on DRAM being the limit; the VQ kernel is issue-bound on the H200, so a multi-pass skeleton may win. First step: Einsum-cascade cost model from Level 1 unit costs before any kernel"
+[layer.kernel.decode_method]
+desc = "how codes become scores / outputs: gather + mma, K-side q.codeword LUT, V-side bin accumulation (sum p per code, then one product with the codebook)"
+values = ["gather + mma", "K LUT", "V bin accumulation"]
+status = "open"
+finding = "inside the 1-pass skeleton Level 1 rejected K LUT (fits only <= 0.75 bit, no faster) and V bin accumulation (10-30x slower, shared atomics); untested with other pass counts or with many queries (verify M = gamma + 1). Static estimate 2026-12-01 (G-packed fp16 LUT, one LDS.64 per code for the 4 GQA heads): per-token cost is K-independent in both gather + mma and K LUT (about 10 vs 10.5 issue slots per token, crude mma weight), so a K LUT does not make K enter the binding resource; K enters only via the LUT footprint (4090: K256 needs V replicas cut to 4, fp32 LUT does not fit) and the LUT build (21 % of token work at H200 32k B1 for K256, <= 5 % at long context)"
+evidence = ["results/E10/vq_cbspace/README.md", "results/E11/klut_static.md"]
+[layer.kernel.unroll_order]
+desc = "explicit unroll factors and instruction order inside a tile (gathers vs mma interleave); today fixed by #pragma unroll and ptxas"
+status = "open"
+finding = "indirectly touched by SUB (outer-loop unroll 1 / 2), JS (reordered softmax), LD / STG (software pipelining), IL; [I] small gain expected while issue count is the limit"
+[layer.kernel.NW]
+desc = "warps per block"
+values = [4, 8, 16]
+status = "searched"
+[layer.kernel.STG]
+desc = "cp.async pipeline stages for the code ring"
+values = [2, 4]
+status = "searched"
+[layer.kernel.SUB]
+desc = "16-token sub-tiles per warp iteration"
+values = [1, 2]
+status = "searched"
+[layer.kernel.replicas]
+desc = "table replicas RK / RV (bank conflicts vs smem)"
+values = ["max that fits", "1/2", "1/4", "1"]
+status = "searched"
+finding = "conflict-free count needed (R >= 8 for 16 B entries); fewer replicas never bought back occupancy"
+[layer.kernel.codebook_placement]
+desc = "split ONE codebook across the memory hierarchy by entry access frequency (VQ-LLM codebook cache, HPCA 2025): entries relabelled by frequency offline, hottest n_reg in registers, next up to n_shared in smem, rest in global / L2; generalised here to per-tier replication (hot entries more smem replicas than cold) -- placement only, the codebook and tau are unchanged"
+values = ["n_reg 0..16", "n_shared tiers", "per-tier replicas (hot R16 / cold R1-R4)", "cold tier in global / L2"]
+status = "open"
+resource = ["smem (graded replicas free table bytes)", "registers (hot tier; H200 slack 0 at the best schedules)", "issue (+1 compare / select per gather)", "L2 latency (cold tier)"]
+finding = "entry-access skew on real KV (h4o4, 5 layers x 2 held-out seqs x 8 heads, 128k positions): top-8 / 16 / 32 / 64 / 128 entries cover 8 / 14-15 / 26-28 / 44-47 / 72-75 % of accesses (uniform 3 / 6 / 13 / 25 / 50 %), hottest entry ~3x uniform, no unused entries -> moderate skew, no small hot set. VQ-LLM slack rule on the H200 best schedules: register slack 0, smem slack ~160 KB (smem is not the binding resource); on the 4090 default: 2 blocks/SM kept with 17 KB smem (R4), which matches the measured 4090 best (OC2 R4). [I] Most promising where tables are big or smem binds: K/V-split K1024 tables, the 4090"
+evidence = ["experiments/50_vq_cbspace (skew measured with the session scratch script, 2026-12-01)", "VQ-LLM arXiv 2503.02236 section V"]
+next = "after the meeting: graded replication prototype together with the K/V-split kernel extension; VQ-LLM policy (schedule first, codebook in the slack) evaluated on the full_v1 data as a baseline"
+[layer.kernel.MB]
+desc = "register cap (__maxnreg__)"
+values = ["none", 255, 128, 96, 80, 64]
+status = "searched"
+[layer.kernel.splits]
+desc = "split-K over the context"
+values = [1, 2, 4, 8, 16, 32, 64]
+status = "fixed"
+finding = "derived from the hardware size, not a design axis (user 2026-12-01): the measured best fills about one wave, B x Hkv x splits ~ 128 blocks for 132 SMs at 1 block/SM (H200 d4 K256 final: 16 / 8 / 4 / 2 at B1 / 2 / 4 / 8, at both 32k and 128k). Rule: splits = SMs x blocks_per_SM / (B x Hkv), rounded to the measured set. Still timed per instance as a check; schedule-spread figures take the best split per schedule"
+evidence = ["results/E11/c1l4/l4px.md", "results/E11/c1l4/raw/l4px_search.json (per_split)"]
+[layer.kernel.heads_per_block]
+desc = "KV heads per block H_b, with per-head or shared table"
+values = [1, 2, 4]
+status = "searched"
+finding = "no gain (L3)"
+evidence = ["results/E10/vq_cbspace/l3.md"]
+[layer.kernel.L4_elements]
+desc = "design elements: LD code prefetch to regs, LZ lazy max, JS joint softmax, IL warp interleave, A32 32-bit smem addresses, TF wide table fill, QP q prologue, RS skewed merge rows, PS persistent blocks, FC fused combine"
+status = "searched"
+evidence = ["results/E11/c1l4/l4.md"]
+[layer.kernel.AG]
+desc = "gather address generation (AG2: K/V rows interleaved, 1 PRMT per code)"
+values = [0, 2]
+status = "searched"
+finding = "182.5 -> 158.1 us at 128k B4"
+evidence = ["results/E11/c1l4/l4ax.md"]
+[layer.kernel.KL_OC]
+desc = "KL 32-bit K-codeword loads; OC occupancy via launch bounds"
+status = "searched"
+evidence = ["results/E11/c1l4/l4ax.md"]
+[layer.kernel.px]
+desc = "ACC16 fp16 P.V accumulator, CB8 fp8 tables, QS q in smem"
+status = "searched"
+finding = "ACC16 158.1 -> 154.3 us; CB8 +15 %"
+evidence = ["results/E11/c1l4/l4px.md", "A44", "A45"]
+
+# ---------------------------------------------------------------- parked and rejected
+[parked.weight_side]
+desc = "co-search of the weight linears: layer fusion + weight codebook config + tiling (incl. Marlin k-slice reduction)"
+status = "parked"
+note = "user 2026-12-01: '나중에 해보자'; headroom A11 (Marlin at 28 % of bandwidth, 14 us fixed cost per call)"
+
+[rejected.codebook_in_L2_or_DSMEM]
+reason = "11-23x slower than replicated smem (H2)"
+[rejected.wgmma_fp8_mma]
+reason = "sm_90 measurements (results/E10/vqhopper_b, A44)"
+[rejected.register_LUT_K16]
+reason = "NO-GO on 4090 and A100; do not re-pitch"
+[rejected.dropping_block_mean]
+reason = "block mean is the novelty (decision 2026-11-29); do not re-pitch"
+[rejected.block_level_token_selection]
+reason = "user decision; do not re-pitch"
+[rejected.tree_drafting]
+reason = "user decision; do not re-pitch"
+[rejected.lattice_codebooks]
+reason = "separate decode kernel; out of scope unless a bound points there (SEARCH_SPACE.md §5)"
+
+# ---------------------------------------------------------------- evaluation: how a candidate is scored (cheapest stage first)
+# Added 2026-12-01 (framework split). Every throughput number carries a tier; fast reports list the assumptions A1-A3.
+[evaluation]
+rules = "configs/specdec_rules.md (spec-dec evaluation rules: definitions, tau protocol, e2e generation length / EOS / accounting, baseline settings; not search axes)"
+final_metric = "end-to-end confirmed tokens/s vs optimized AR of the same target (and vs SnapKV-4096), exact greedy verification; report decode-only and incl. prefill + encode"
+tool = "python -m specrq.eval fast | real plan | real report | selftest (specrq/eval/README.md); model core specrq/eval/model.py"
+axis_keep_rule = "keep an axis only if, at the same bits, 'fix bits, take the cheapest structure' loses tok/s against the measured-tau oracle (regret per experiments/53_template_select/degeneracy.py; current space: HW@2b 0.1 % mean / 1.1 % max, so (d, K, stages) at fixed bits is degenerate there)"
+
+[evaluation.stages.static_cost]
+order = 0
+name = "static cost"
+what = "smem / register budget per block and SM, gathers and instructions per element"
+tool = "experiments/65_onchip_budget/{budget_lib,analyze,ptxas_check}.py"
+cost = "seconds to minutes, CPU (ptxas on local toolchain, <= 6 jobs)"
+gate = "fits the on-chip budget (smem, registers, no spills); otherwise the config is dropped before any GPU time"
+evidence = ["results/E11/onchip/budget.md"]
+
+[evaluation.stages.attn_proxy]
+order = 1
+name = "attention-error proxy"
+what = "per-layer attention-output error of the codebook on held-out KV, all 32 layers"
+tool = "experiments/50_vq_cbspace/cb_quality.py (summaries: experiments/66_cb_axes/summarize_q.py)"
+cost = "~10-15 min, 1 GPU"
+gate = "Spearman rho 0.96 with tau_g10 (results/E11/tau_pred/curve.md): screen out dominated configs at the same bits"
+evidence = ["results/E11/tau_pred/curve.md", "results/E11/cb_axes/quality.md", "results/E10/vq_cbspace/quality_km32.md"]
+
+[evaluation.stages.tau]
+order = 2
+name = "tau (teacher-forced)"
+what = "acceptance per gamma, lb_tau greedy, gen 256, G 10, e44km 7 cells (+ e44bench / SCBench cells)"
+tool = "experiments/26_magicvq/lb_tau.py (runners experiments/59_e44h4, experiments/62_e44_bench_tau)"
+cost = "~1-2 GPU-h per draft set (H200)"
+gate = "tau of the candidate vs the same-bits reference (noise: differences < 0.3 are equal, PLAN.md §6)"
+evidence = ["results/E7/vq_pos/tau_json", "results/E11/e44bench/tau.md"]
+
+[evaluation.stages.kernel_time]
+order = 3
+name = "kernel time"
+what = "draft attention kernel us per (template, schedule, ctx, B)"
+tool = "experiments/50_vq_cbspace/l4.py (+ l4ax / l4px runners)"
+cost = "minutes per template x workload on an empty GPU, plus compile"
+gate = "measured cost exists for the template (else fast marks the row 'kernel missing')"
+evidence = ["results/E11/c1l4/l4px.md"]
+
+[evaluation.stages.fast]
+order = 4
+name = "fast throughput"
+what = "model tok/s from tau + step constants + kernel us, per composition mode (uniform / independent)"
+tool = "python -m specrq.eval fast"
+cost = "seconds, CPU"
+gate = "beats AR and SnapKV-4096 in the target cells by more than the model error of the cell type (real vs fast)"
+evidence = ["results/E11/fig/speedup_ar_latest.md"]
+
+[evaluation.stages.real_e2e]
+order = 5
+name = "real e2e"
+what = "end-to-end run on the H200 (e2e_vqb.py, one fresh process per shape, all_active accounting)"
+tool = "python -m specrq.eval real plan (preset + command) -> experiments/26_magicvq/run_e2e_govreport_h200.sh -> python -m specrq.eval real report"
+cost = "~1-2 h H200 per task (8 shapes)"
+gate = "final: measured tok/s vs AR and SnapKV, decode-only and incl. prefill + encode, with break-even generation length"
+evidence = ["results/E11/gov_e2e_h200_v2/README.md", "results/E11/pg_e2e_h200/README.md"]
+
+[evaluation.tiers]
+predicted = "any input is a proxy tau (results/E11/tau_pred/curve.json ceil fit on the attn proxy), a static cost or a what-if us"
+composed = "measured tau + measured kernel / step constants combined by the model (today's speedup_ar)"
+measured = "real end-to-end run (e2e_vqb.py, all_active accounting)"
+
+[evaluation.assumptions]
+A1 = "tau is independent of B, and teacher-forced tau (lb_tau) = generation tau"
+A2 = "additive step: t_step = REST + WIN + sum of per-layer kernel us; no launch gaps, no overlap"
+A3 = "verify(g) = batch-grid e2e verify of g + 1 tokens; t_enc = constant per round (configs/defaults.toml model.tenc = 0.41 ms, stale: 3-19x the CUDA encoder measured in gov_e2e_h200_v2; fast --tenc measured uses the measured per-(ctx, B) median), 0 for SnapKV; accept / host time per round not modelled"
+
+# ---------------------------------------------------------------- search protocols: how a kernel search is run (equal effort per template)
+# Added 2026-12-01 (user decision): the earlier searches gave the templates unequal, local effort (history table:
+# results/E11/c1l4/SEARCH_HISTORY.md), so final-kernel bests and cross-template comparisons are biased.
+[search_protocol.full_v1]
+status = "open"
+decided = "2026-12-01 (user): equal-budget, wider search of every template at ONE workload, then a check at all workloads, a cross-template transfer matrix and a throughput conversion"
+history = "results/E11/c1l4/SEARCH_HISTORY.md"
+driver = "experiments/50_vq_cbspace/full_v1.py (stages), full_v1_report.py (report), run_full_v1.sh (starfish launcher)"
+output = "results/E11/c1l5/raw/ (plans, jsonl rows), results/E11/c1l5/full_v1.md"
+gpu = "H200 (starfish); verified and dry-run on the RTX 4090 (shark) only"
+templates = ["d4 K256", "d4 K128", "d4 K64", "R2 d8 K256 S2", "P0 d8 K256"]
+format = "fp16 tables (CB8 0), SC 1, block mean E0 >= 1, K <= 256, 8-bit codes"
+search_workload = "n 131072, B 4, Hkv 8, G 4, M 1"
+splits = [1, 2, 4, 8, 16, 32, 64]
+splits_rule = "every instance times every split count and keeps the best (hardware-derived axis); the best split is recorded"
+accuracy = "rel <= 5e-3 vs the fp32 reference (ACC16: the emulated reference, same tol), two runs bit-identical; only passing instances are timed; failures recorded by category (compile / launch / accuracy / error / crash)"
+timing = "l4.py K1 accounting (partial kernel + split combine), CUDA graph over R cache copies > 3 x L2, median; search reps 7, confirm / cross reps 11"
+order = ["s1", "s2", "s3", "s4", "confirm", "cross", "rand"]
+order_note = "rand runs last and can be cut (--deadline); the report renders whatever is complete and marks rand partial"
+compile = "modules of 60 instances (3 per TU), ninja with <= 6 nvcc on the local toolchain; in the search stages the next chunk compiles while the current one is timed; confirm / cross compile first"
+[search_protocol.full_v1.stages.s1]
+what = "core knobs, full factorial per template; implementation elements all off"
+NW = [4, 8, 16]
+SUB = [1, 2, 4]
+STG = [2, 3, 4]
+replicas = [1, 2, 4, 8, 16, 32]
+replicas_rule = "RK = RV, powers of two (AG1 needs them), every value whose smem fits, including values above the conflict-free cap"
+MB = [64, 80, 96, 128, 255]
+fixed = "LD LZ JS IL A32 TF QP RS 0, E0a, AG 0, KL 0, ACC16 0, QS 0, OC 0, PS 0, FC 0"
+note = "SUB 4 and STG 3 need no kernel change (compiled and passed the accuracy check on sm_89, 2026-12-01)"
+[search_protocol.full_v1.stages.s2]
+what = "2^9 = 512 combinations of LD LZ JS IL A32 TF QP RS and E0 (a / b)"
+centres = "top-4 s1 configs per template (128k B4 search time)"
+collapse = "JS at SUB 1 -> JS 0 and STG with LD -> STG 2 (the kernel ignores the field): counted, timed once"
+[search_protocol.full_v1.stages.s3]
+what = "new axes, full factorial"
+centres = "top-4 s2 configs per template"
+AG = [0, 1, 2]
+KL = [0, 1]
+ACC16 = [0, 1]
+QS = [0, 1]
+OC = "0 and every OC in 2..8 with OC x NW x 32 <= threads / SM, OC x (smem + 1 KB) <= smem / SM, OC <= blocks / SM and register cap 64 K / (OC NW 32) >= 64 (MB lowered to that cap, recorded)"
+rules = "KL only with AG >= 1 (AG 0 KL 1 skipped and counted); AG2 forces R x entry bytes = 128 per side (replicas set, recorded, instance kept or recorded infeasible)"
+[search_protocol.full_v1.stages.s4]
+what = "FC {0, 1} x PS {0, 1}"
+centres = "top-4 s3 configs per template"
+[search_protocol.full_v1.stages.confirm]
+select = "top-5 per template by the 128k B4 search time (s1-s4 rows)"
+workloads = "32k / 128k x B 1 / 2 / 4 / 8"
+runs = 2
+reps = 11
+report = "per template: is the 128k B4 best also the best within 2 % at the other workloads, and the loss where it is not"
+[search_protocol.full_v1.stages.cross]
+what = "every ordered pair A -> B at 128k B4: B run with A's confirmed best schedule (schedule = all fields except D / LK / S)"
+mappings = ["(i) same knobs", "(ii) budget-relative: replicas = the same fraction of the max power of two that fits (capped at the conflict-free count: 16 for d4, 8 for d8), AG2 rule applied"]
+loss = "time / B's own best - 1 (B's own = the diagonal of the same runs)"
+budget = "per-SM budget vector of every instance: table smem share, staging + other smem share, register-file share at the resident blocks of its best split (as results/E11/onchip/budget.md (c)); loss vs L1 mismatch, Spearman"
+infeasible = "recorded with the reason"
+runs = 2
+reps = 11
+[search_protocol.full_v1.stages.rand]
+n = 800
+seed = 20261201
+seed_rule = "random.Random('20261201|<template name>') per template"
+space = "uniform over the joint valid canonical space of NW SUB STG R MB, the 9 element bits, AG KL ACC16 QS OC (0, 2..8), FC PS: rejection sampling; rejected = non-canonical (JS at SUB 1, STG != 2 with LD, KL without AG), AG2 replica rule, smem, OC fit, duplicates; rejection rate per reason recorded"
+purpose = ["unbiased distribution of time / best", "check of the staged search: flag any random config > 2 % faster than the staged best"]
+schedule = "timed last, in rounds of 50 per template interleaved across templates"
+[search_protocol.full_v1.stages.throughput]
+tool = "full_v1_report.py section 7 (specrq.eval model: tau of the 128k e44km cells, batch-grid 128k B4 step constants, new 128k B4 kernel us)"
+cells = ["syn_quote", "pg19", "ruler_niah_multikey_3", "ruler_qa_1", "ruler_cwe"]
+cases = ["(a) each template with its own best schedule", "(b) all templates with template X's schedule, each X", "(c) all with the single schedule best on average"]
+report = "where the template choice flips, and the tok/s regret (tier composed)"

@@ -1,0 +1,179 @@
+# SpecRQ run defaults (phase 1: the active e2e pipeline). Rule: an input not given -> the value from here.
+#
+# Resolution (tools/cfg.py), later wins:
+#   1. this file
+#   2. [hosts.<name>] below, picked by socket.gethostname() (override with env SR_HOST=<name>)
+#   3. configs/presets/<preset>.toml (env SR_PRESET=<preset>, or cfg.py --preset; runners: PRESET=<preset>)
+#   4. env SR_<SECTION>_<KEY> (dots -> '_', upper case), e.g. SR_E2E_GAMMAS="3 4", SR_TMUX_PIN=1
+#   5. cfg.py --set section.key=value (the e2e runner turns its old env inputs TASK / SHAPES / ... into --set)
+# Hosts and presets may only override keys that exist here (typo guard), except inside tables that are empty here.
+# Strings may reference other values as ${section.key}; ${REPO} = the repository root of the loaded cfg.py.
+# Values from env / --set are coerced to the type of the default (lists: whitespace-separated or a TOML array).
+#
+# Usage:
+#   python tools/cfg.py --dump                     resolved config (JSON) + hash
+#   python tools/cfg.py --get e2e.gammas           one value
+#   python tools/cfg.py --export e2e               shell assignments E2E_<KEY>=... (dicts -> bash assoc arrays)
+#   python tools/cfg.py --check e2e.inputs         inputs exist? prints "[input] <sha256>  <path>"
+#   python tools/cfg.py --preset e11pg --cpuset 5  CPU set of GPU 5 on this host
+#   python: sys.path.insert(0, "<repo>/tools"); import cfg; c = cfg.load(preset=None, overrides=())
+# Change a default here only on purpose (it changes every later run); one-off changes go in a preset or --set.
+
+[paths]
+# Every data / model / codebook / prompt / output / temp path of the core code (restructure step 1, 2026-12-03).
+# Python: from specrq import paths as SP; SP.get("model"). Shell: python3 tools/cfg.py --get paths.<key> (or --export paths).
+# Override one: env SR_PATHS_<KEY>=..., a host profile (hosts.<name>.paths.<key>) or --set paths.<key>=...
+# -- roots
+data = "/data/lsh"                                     # local-disk root of our data and outputs (never the NAS)
+models = "/data/models"                                # base model checkpoints (HF dirs)
+temp = "${paths.data}/temp"                            # temp files and compile caches (run_tmux.sh exports the cache vars under it)
+# -- models and datasets
+model = "${paths.models}/llama3.1_8b_instruct"         # Llama-3.1-8B-Instruct, MODEL of e2e_real / mv_common / kvtau_common / rqd_train
+datasets = "${paths.data}/datasets"                    # local dataset copies
+longbench = "${paths.datasets}/longbench/data"         # LongBench jsonl (lb_tasks.LB, rqd_e2e prep)
+pg19 = "${paths.datasets}/pg19-test/data"              # PG-19 test parquet (mv_common.PG19, lb_tasks.PG19)
+# -- KV codebooks, tau and e2e outputs
+results_accept = "${paths.data}/results_accept"        # tau / codebook / e2e result root
+outroot = "${paths.results_accept}/magicvq"            # e2e_real.OUTROOT = mv_common.OUTROOT (lb_tau writes <outroot>/lb)
+e2e_real = "${paths.outroot}/e2e_real"                 # e2e run jsons and prompt files prompts_<task>_ctx<ctx>.json (e2e_real.OUT)
+prompts = "${paths.e2e_real}"
+cb_dir = "${paths.outroot}/cb"                         # KV codebooks (e2e_vqb.cb_path, rqd_train.CBDIR, l4.py real codebooks)
+cb_e2e = "${paths.cb_dir}/cb_d8K256x2_post_cn_e2enkl_w10.pt"   # e2e-trained d8 K256 x 2 post-RoPE codebook (pos_shift.CB, cb_quality.E2E_CB, bmu_tau selftests)
+kvtau = "${paths.results_accept}/kvtau"                # kvtau_common.OUTROOT
+kvtau_cb = "${paths.kvtau}/bf16"                       # pre-RoPE greedy RQ codebooks of mv_common.CB 'a' / 'c'
+# -- training data and weight checkpoints
+ckpts = "${paths.data}/ckpts"                          # heavy checkpoints and activation dumps
+acts = "${paths.ckpts}/magicvq_v6/acts"                # rqd_collect K / V / Q activation dumps (rqd_train.ACTS; cb_quality, pos_shift, export_cb)
+acts_train = "${paths.ckpts}/magicvq_v6/train"         # rqd_train.TRAIN (per-layer training samples)
+rqd_seqs = "${paths.ckpts}/magicvq_v10"                # rqd_e2e.DATA (prep token sequences seqs_T<T>.pt)
+w2_ckpt = "${paths.ckpts}/weightvq/sub1b8/d8K256L2_N_noft_n192"   # nested 2-bit DbD weight checkpoint (kvtau_common.CKPT)
+w2_draft_b = "${paths.results_accept}/sub1b8/baseN_d8K256L2/kd1/train_B_bf16/draft_codebooks.pt"   # its draft-B k1 codebooks (kvtau_common.DRAFT_B)
+w4 = "${paths.ckpts}/weightvq/llama31_8b/int4_marlin_gptq_g128_pile128x2048"   # INT4 Marlin draft weights
+# -- runner outputs, logs, environments, caches, toolchain
+results_h200 = "${paths.data}/results_h200"            # runner OUT roots
+logs = "${paths.data}/logs"                            # run_tmux.sh / jobs.sh job logs and meta (SPECRQ_DATA=<d> still wins: <d>/logs)
+hf_home = "${paths.data}/hf_cache"                     # HF_HOME of run_tmux.sh jobs (SPECRQ_DATA=<d> still wins: <d>/hf_cache)
+envs = "${paths.data}/envs"                            # local-disk python envs (envs.* below)
+tmp = "${paths.temp}/tmp"                              # TMPDIR default of runners outside run_tmux.sh (run_full_v1.sh, e2e runner, export_cb)
+torch_ext = "${paths.temp}/torch_extensions"           # TORCH_EXTENSIONS_DIR default (same runners)
+triton_cache = "${paths.temp}/triton_cache"            # TRITON_CACHE_DIR default (same runners)
+cuda_local = "${paths.temp}/cuda129_local"             # local CUDA 12.9 copy (compile I/O off the NAS)
+# -- kernel builds and kernel inputs
+cbq = "${paths.temp}/cbq"                              # cb_quality.py --save_cb k-means codebooks (export_cb.py --src), by convention
+l4_gen = "${paths.temp}/c1_gen"                        # l2.py / l4.py generated kernel sources and builds
+l4_real = "${paths.temp}/c1l4_real"                    # l4.py --real_dir default: dumped real K / V kv_L<l>.pt
+vqb_build = "${paths.temp}/e2evqb/build"               # e2e_vqb torch extensions
+
+[envs]
+torch_py = "${paths.envs}/nestvq_fi/bin/python"       # python with torch / triton / FlashInfer (run_full_v1.sh FI)
+e2e_py = "${envs.torch_py}"                            # run_e2e_govreport_h200.sh PY
+
+[host]
+# generic values; [hosts.<name>] overrides them per machine
+nice = 10
+omp_threads = 8                                        # OMP_NUM_THREADS / MKL_NUM_THREADS of e2e runs and pinned jobs
+compile_jobs = 6                                       # L4_JOBS = MAX_JOBS of extension builds (shark rule: <= 6)
+cuda_home = ""                                         # "" -> first existing of kernel.cuda_home_search
+conda_sh = "/hai/anaconda3/etc/profile.d/conda.sh"     # run_tmux.sh (SPECRQ_CONDA_SH still wins)
+cpu_groups = []                                        # [{gpus = [..], cpus = "taskset list"}], used when tmux.pin
+
+[tmux]
+pin = true    # default on since 2026-12-01 (user); SR_TMUX_PIN=0 turns it off. true: run_tmux.sh wraps the job in env OMP/MKL=host.omp_threads nice -n host.nice taskset -c <cpus of its GPUs>
+
+[e2e]
+# experiments/26_magicvq/run_e2e_govreport_h200.sh (E11 e2e, one fresh process per shape). Old env inputs still work:
+# TASK PREFIX SKIP SHAPES GEN2 GAMMAS REF PY OUT VQB_KEY VQB_ENC PLAN_CACHE VQB_PLAN_CACHE L4_JOBS MV_MARLIN_TILE WAIT_MAX_S
+task = "lbcite_govreport"
+ctx = 32768
+prefix = "govh200e2"
+out = "${paths.results_h200}/e11gov2"
+skip = ""                     # first prompt row ("" = e2e_real default 0, no --skip flag)
+skip_by_b = {}                # per batch size, e.g. {"8" = "40"}; wins over skip
+shapes = ["1:256", "4:256:r1", "4:256:r2", "4:256:r3", "8:256"]   # B:gen[:rep]
+gen2 = 1                      # 1 -> shapes_gen2 appended (the runner sets 0 when SHAPES is given)
+shapes_gen2 = ["1:512", "4:512", "8:512"]
+gammas = [3, 4, 6]
+gammas_by_b = {}              # per batch size, e.g. {"24" = "3"}; wins over gammas
+ref = 0                       # 1 -> cfg_ref configs appended
+cfg_base = ["ar"]
+cfg_gamma = ["snapkv4096", "vqph4o4b128kvL1+r128"]   # each -> <name>:<gamma> for gamma in gammas
+cfg_ref = ["vqpL2+r128@n10:6"]
+script = "experiments/26_magicvq/e2e_vqb.py"
+nproc = 1
+reps = 3
+accounting = "all_active"
+flags = ["--soft_rep_check", "--draft_w4", "${paths.w4}", "--draft_fp16", "--fuse", "--vq_wave_chunks", "--vq_attn", "mma",
+         "--bf16_attn", "fi", "--bf16_wave_chunks", "--verify_tile", "fix", "--draft_stages", "3", "--verify_stages", "3",
+         "--cbx", "n10=${paths.cb_dir}/cb_d8K256x2_post_cn_e2enkl_w10.pt"]
+vqb_key = ""                  # "" -> e2e_vqb default by device (kernel.sm_*)
+marlin_tile = "64,256"        # MV_MARLIN_TILE
+plan_cache = 1                # 1 -> VQB_PLAN_CACHE = plan_cache_file (A50 fix); 0 -> tune in every process
+plan_cache_file = "${e2e.out}/plans.json"
+timeout_s = 5400              # per shape process
+wait_max_s = 7200             # wait for an empty GPU
+tries = 3                     # retries when a foreign process shows up
+check_tau = "/hai/home/lsh/SpecRQ/results/E11/e44bench/raw/tau_e44bench_e2e_lbcite_govreport_ctx32768.json"   # e2e_vqb_check.py --tau; "none" = skip the check
+inputs = ["${paths.prompts}/prompts_${e2e.task}_ctx${e2e.ctx}.json", "${paths.cb_dir}/cb_h4o4.pt",
+          "${paths.cb_dir}/cb_d8K256x2_post_cn_e2enkl_w10.pt", "${paths.w4}/marlin_linears.pt"]
+
+[e2e.env]
+# exported by the runner for every shape process (measurement protocol, results/E11/batch_grid/README.md)
+PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
+PYTHONHASHSEED = "0"
+HF_DATASETS_OFFLINE = "1"
+PYTHONUNBUFFERED = "1"
+TOKENIZERS_PARALLELISM = "false"
+MV_LUT_VARIANT = "a100"
+MV_AR1 = "skip"
+
+[summarize]
+# experiments/26_magicvq/e2e_govreport_summarize.py defaults (the runner passes --dir / --prefix / --task / --ctx itself)
+prefix = "govh200"            # the first gov_report run (2dcbddf); the runner uses e2e.prefix
+model_json = "${REPO}/results/E11/fig/speedup_ar.json"
+model_cell = "LB-Cite gov_report 32k"
+
+[kernel]
+# experiments/26_magicvq/e2e_vqb.py
+encoder = "cuda"              # VQB_ENC default: cuda | v2 | v1
+plan_cache = ""               # VQB_PLAN_CACHE default ("" = off; the runner sets it from e2e.plan_cache_file)
+splits = [1, 2, 4, 8, 16, 32] # --vqb_splits default
+cuda_home_search = ["${paths.cuda_local}", "/usr/local/cuda-12.9"]   # after VQB_CUDA_HOME and host.cuda_home
+
+[kernel.sm_90]
+# H200 e11px best (results/E11/c1l4/l4px.json, every d4 K256 workload): e11ax AG2 schedule + ACC16 (FC forced 0, RG 1 added)
+cc = [9, 0]
+key = "D4_LK8_S1_NW16_STG2_SUB2_RK16_RV16_MB128_LD0_LZ1_JS1_IL0_A320_TF1_QP1_RS1_PS0_FC0_SC1_E01_AG2_ACC161"
+
+[kernel.sm_89]
+# RTX 4090: the H200 schedule with NW 8 (smem 98,336 B <= 99 KB)
+cc = [8, 9]
+key = "D4_LK8_S1_NW8_STG2_SUB2_RK16_RV16_MB128_LD0_LZ1_JS1_IL0_A320_TF1_QP1_RS1_PS0_FC0_SC1_E01_AG2_ACC161"
+
+[tau]
+# tau protocol of the reported runs (config of results/E11/e44bench/raw/tau_e44bench_e2e_lbcite_govreport_ctx32768.json).
+# Declared only: lb_tau.py / bmu_tau.py do not read it yet (phase 2); lb_tau.py's own argparse defaults differ (n 20, G 6, min_gen 128).
+gen = 256
+G = 10
+n = 4
+n_cand = 60
+min_gen = 32
+min_frac = 0.75
+
+[model]
+# throughput model of experiments/53_template_select/speedup_ar.py and oracle_l4.py:
+# tok/s = B tau_g / (g t_step + verify(g) + t_enc), best g in gammas
+gammas = [3, 4, 6, 10]
+tenc = 0.41                   # ms per round, VQ block-encode cost
+
+[hosts.shark]
+# 8x RTX 4090; GPUs 0-3 on NUMA node 0, 4-7 on node 1 (memory gpu-cpu-usage-policy)
+host.nice = 10
+host.omp_threads = 8
+host.compile_jobs = 6
+host.cuda_home = "${paths.cuda_local}"                 # local CUDA 12.9 copy (keep compile I/O off the NAS)
+host.cpu_groups = [{gpus = [0, 1, 2, 3], cpus = "0-15,32-47"}, {gpus = [4, 5, 6, 7], cpus = "16-31,48-63"}]
+
+[hosts.starfish]
+# 1x H200 NVL (GPU 0 on NUMA node 1; results/E7/h200_tp1_*.md, results/E11/gov_e2e_h200/README.md)
+host.cuda_home = "/usr/local/cuda-12.9"                # recorded as the vqb build cuda_home of the H200 e2e runs
+host.cpu_groups = [{gpus = [0], cpus = "24-47,120-143"}]

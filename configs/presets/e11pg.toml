@@ -1,0 +1,20 @@
+# E11 e2e on the MagicDec PG-19 32k rows (H200; results/E11/pg_e2e_h200, commit 24051e1). One invocation reproduces the
+# three invocations of results/E11/pg_e2e_h200/raw/e11pg_chain.sh, in the same order:
+#   SHAPES="8:80 8:256"   SKIP=40 GAMMAS="3 4"   (official MagicDec B8 rows 40-47)
+#   SHAPES="16:80 16:256" SKIP=80 GAMMAS="3 4"   (official B16 rows 80-95)
+#   SHAPES="24:256"       SKIP=80 GAMMAS="3"     (rows 80-103)
+# with TASK=pg19md PREFIX=pgh200 REF=0 OUT=<results_h200>/e11pg.
+# check_tau = "none": e2e_vqb_check.py has tau references for gov_report only (the 24051e1 run defaulted to the
+# gov_report tau json and failed with "not in the tau json").
+# Launch (starfish, repo root): PRESET=e11pg tools/run_tmux.sh <name> 0 nestvq -- bash experiments/26_magicvq/run_e2e_govreport_h200.sh
+[e2e]
+task = "pg19md"
+prefix = "pgh200"
+out = "${paths.results_h200}/e11pg"
+ref = 0
+shapes = ["8:80", "8:256", "16:80", "16:256", "24:256"]
+gen2 = 0
+gammas = [3, 4]
+skip_by_b = {"8" = "40", "16" = "80", "24" = "80"}
+gammas_by_b = {"24" = "3"}
+check_tau = "none"

@@ -1,0 +1,21 @@
+# E11 e2e gov_report on the H200 (experiments/26_magicvq/run_e2e_govreport_h200.sh package defaults at 5710628):
+# LongBench-Cite gov_report 32k, PREFIX govh200e2, OUT <results_h200>/e11gov2, shapes B1 / B4 r1-r3 / B8 at gen 256 then
+# B1 / B4 / B8 at gen 512, gamma 3 4 6, REF 0, CUDA encoder, plan cache on. These equal configs/defaults.toml today; the
+# preset pins them so a later change of the defaults does not silently change this run.
+# Launch (starfish, repo root): PRESET=e11gov2 tools/run_tmux.sh <name> 0 nestvq -- bash experiments/26_magicvq/run_e2e_govreport_h200.sh
+[e2e]
+task = "lbcite_govreport"
+ctx = 32768
+prefix = "govh200e2"
+out = "${paths.results_h200}/e11gov2"
+skip = ""
+shapes = ["1:256", "4:256:r1", "4:256:r2", "4:256:r3", "8:256"]
+gen2 = 1
+shapes_gen2 = ["1:512", "4:512", "8:512"]
+gammas = [3, 4, 6]
+ref = 0
+plan_cache = 1
+check_tau = "/hai/home/lsh/SpecRQ/results/E11/e44bench/raw/tau_e44bench_e2e_lbcite_govreport_ctx32768.json"
+
+[kernel]
+encoder = "cuda"

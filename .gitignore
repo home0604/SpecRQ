@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+VQLLM/
+ckpts/
+*.pt
+*.pth
+*.safetensors
+wandb/
+.specrq_env
+.nfs*
