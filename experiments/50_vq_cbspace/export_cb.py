@@ -12,74 +12,18 @@ Usage (paths.* = configs/defaults.toml [paths], e.g. python3 tools/cfg.py --get 
        python experiments/50_vq_cbspace/export_cb.py --src <paths.cbq>/km --out <paths.cb_dir>
        python experiments/50_vq_cbspace/export_cb.py --check <paths.cbq>/km_pg/L2.pt --configs P12pg8
          (CPU: encode / decode one layer through bmu_tau's BlockMuQuant + KVQuant per_pos path == cb_quality's recon)
+Restructure step 2d (2026-12-03): config_st, check and the export itself moved to specrq/train/export.py (export_km);
+this file keeps the CLI and output names.
 """
 import argparse
-import math
-import glob
 import os
-import re
 import sys
 
-import torch
-
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))  # repo root
-from specrq import paths as SP  # noqa: E402  (configs/defaults.toml [paths])
 from specrq.vq.codec import pg_expand  # noqa: E402,F401  (moved from this file, restructure step 2a)
-from specrq.vq.format import p_dict  # noqa: E402
-
-
-def config_st(p, n):
-    """one config of a per-layer cb_quality file -> the per-layer pieces of the export: (cb [kv][stage], per_pos)"""
-    d = p["configs"][n][0]
-    pg = p.get("pos_groups", {}).get(n)
-    if pg:
-        return [[pg_expand(c, d).half() for c in p["cbs"][n][kv]] for kv in (0, 1)], True
-    return [[c.half() for c in p["cbs"][n][kv]] for kv in (0, 1)], False
-
-
-def check(path, cfgs):
-    """CPU: one layer of cb_quality output, exported as main() does (fp16 cb / sd), through kvtau KVQuant (per_pos) +
-    bmu_tau BlockMuQuant (block 128, KV, keep_first 16) == cb_quality.recon with the same fp16-rounded cb / sd."""
-    import sys
-    here = os.path.dirname(os.path.abspath(__file__))
-    for sub in ("25_kvtau", "26_magicvq", "44_vq_pos"):
-        sys.path.insert(0, os.path.join(here, "..", sub))
-    sys.path.insert(0, here)
-    import cb_quality as CQ
-    import rqd_train as RT
-    from pos_shift import cos_sin
-    from kvtau_common import KVQuant
-    from bmu_tau import BlockMuQuant
-    import json
-    import math
-    p = torch.load(path, weights_only=False)
-    l = int(re.search(r"L(\d+)\.pt$", path).group(1))
-    assert p["args"].get("nb", 128) == 128
-    meta = json.load(open(f"{RT.ACTS}/meta.json"))
-    x = torch.load(f"{RT.ACTS}/s{meta['seqs'][10]['idx']}_L{l}.pt")
-    T = x["K"].shape[0]
-    K = RT.rope(x["K"].float(), *cos_sin(torch.arange(T) + 114688))
-    V = x["V"].float()
-    tmp = os.path.join(os.environ.get("TMPDIR", SP.get("tmp")), "export_cb_check.pt")
-    for n in (cfgs or list(p["cbs"])):
-        d, Ks = p["configs"][n][0], p["configs"][n][1]
-        cb, per_pos = config_st(p, n)
-        st = {"d": d, "sizes": list(Ks), "layout": "hf", "per_pos": per_pos, "cb": [cb],
-              "mu": [[torch.zeros_like(p["sd"][kv]).half() for kv in (0, 1)]], "sd": [[p["sd"][kv].half() for kv in (0, 1)]]}
-        torch.save(st, tmp)
-        q = BlockMuQuant(KVQuant(tmp, dev="cpu"), 128, "KV")
-        q.keep_first = CQ.SINKS
-        for kv, t in ((0, K), (1, V)):
-            y = q.quant_pos(0, kv, t[None], [len(Ks)], 0)[len(Ks)][0]
-            # cb_quality reference with the same fp16-rounded tables (group form, not the expanded one)
-            ref_cb = [c.half().float() for c in p["cbs"][n][kv]]
-            y0 = CQ.recon(t, p["sd"][kv].half().float(), ref_cb, d)
-            dm = (y - y0).abs().max().item()
-            rel = ((y - y0) ** 2).sum().sqrt().item() / ((t - y0) ** 2).sum().sqrt().item()
-            print(f"[check L{l}] {n} {'K' if kv == 0 else 'V'} per_pos {per_pos} cb {tuple(cb[kv][0].shape)}: "
-                  f"max |bmu - cb_quality| {dm:.2e}, rel to quant error {rel:.2e}, quant rel err "
-                  f"{((t - y0)[CQ.SINKS:] ** 2).sum().sqrt().item() / (t[CQ.SINKS:] ** 2).sum().sqrt().item():.4f}", flush=True)
-    os.remove(tmp)
+from specrq.vq.format import p_dict  # noqa: E402,F401
+from specrq.train import export as TX  # noqa: E402
+from specrq.train.export import check, config_st  # noqa: E402,F401  (moved here, step 2d)
 
 
 def main():
@@ -95,40 +39,8 @@ def main():
     if a.check:
         return check(a.check, a.configs.split(",") if a.configs else None)
     assert a.src and a.out, "--src and --out are required (except with --check)"
-    files = {int(re.search(r"L(\d+)\.pt$", f).group(1)): f for f in glob.glob(f"{a.src}/L*.pt")}
-    L = sorted(files)
-    assert L == list(range(32)), f"need layers 0..31, have {L}"
-    per = [torch.load(files[l], weights_only=False) for l in L]
-    cfgs = a.configs.split(",") if a.configs else list(per[0]["cbs"])
-    os.makedirs(a.out, exist_ok=True)
-    for kc, vc in ([c.split("/") for c in a.combos.split(",")] if a.combos else []):
-        (dk, Kk, pk, shk), (dv, Kv, pv, shv) = per[0]["configs"][kc], per[0]["configs"][vc]
-        assert not set(per[0].get("pos_groups", {})) & {kc, vc}, (kc, vc, "combos of position-group configs: not supported")
-        assert dk == dv and len(Kk) == len(Kv) == 1, (kc, vc)  # the tau quantizer (kvtau KVQuant) takes one d
-        tag = f"km_k{kc.lower()}v{vc.lower()}{a.tag_suffix}"
-        st = p_dict(dk, [max(Kk[0], Kv[0])], sizes_kv=[list(Kk), list(Kv)], draft_levels=[1], per_pos=False,
-                    cb=[[[p["cbs"][kc][0][0].half()], [p["cbs"][vc][1][0].half()]] for p in per],
-                    mu=[[torch.zeros_like(p["sd"][kv]).half() for kv in (0, 1)] for p in per],
-                    sd=[[p["sd"][kv].half() for kv in (0, 1)] for p in per],
-                    trained={"tag": tag, "kind": f"kmeans+blockmean{per[0]['args'].get('nb', 128)} K {kc} / V {vc}",
-                             "precision": [pk, pv], "head_shared": [shk, shv], "args": per[0]["args"]})
-        path = f"{a.out}/cb_{tag}.pt"
-        torch.save(st, path)
-        print(path, "d", dk, "K", Kk, "V", Kv, "mean bits", (math.log2(Kk[0]) + math.log2(Kv[0])) / 2 / dk)
-    for n in cfgs:
-        d, Ks, prec, sh = per[0]["configs"][n]
-        pieces = [config_st(p, n) for p in per]
-        st = p_dict(d, list(Ks), draft_levels=list(range(1, len(Ks) + 1)), per_pos=pieces[0][1],
-                    cb=[cb for cb, _ in pieces],
-                    mu=[[torch.zeros_like(p["sd"][kv]).half() for kv in (0, 1)] for p in per],
-                    sd=[[p["sd"][kv].half() for kv in (0, 1)] for p in per],
-                    trained={"tag": f"km_{n.lower()}{a.tag_suffix}", "kind": f"kmeans+blockmean{per[0]['args'].get('nb', 128)}",
-                             "precision": prec, "head_shared": sh, "args": per[0]["args"]})
-        if per[0].get("pos_groups", {}).get(n):
-            st["trained"]["pos_groups"] = per[0]["pos_groups"][n]
-        path = f"{a.out}/cb_km_{n.lower()}{a.tag_suffix}.pt"  # lowercase: mv_common draft-name regex is [a-z0-9_]
-        torch.save(st, path)
-        print(path, "d", d, "K", Ks, "bits", sum(torch.tensor(k).log2().item() for k in Ks) / d)
+    TX.export_km(a.src, a.out, a.configs.split(",") if a.configs else None, a.tag_suffix,
+                 a.combos.split(",") if a.combos else None)
 
 
 if __name__ == "__main__":

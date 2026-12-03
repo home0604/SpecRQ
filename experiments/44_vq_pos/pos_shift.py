@@ -26,42 +26,10 @@ D, HKV, d, SINKS = RT.D, RT.HKV, RT.d, RT.SINKS
 CB = SP.get("cb_e2e")
 
 
-def llama3_inv_freq():
-    """Llama-3.1 'llama3' RoPE scaling (theta 5e5, factor 8, low 1, high 4, original 8192) -> scaled inv_freq [64]."""
-    inv = 1.0 / (500000.0 ** (torch.arange(0, D, 2, dtype=torch.float64) / D))
-    orig, fac, lo, hi = 8192, 8.0, 1.0, 4.0
-    wl = 2 * math.pi / inv
-    smooth = (orig / wl - lo) / (hi - lo)
-    out = torch.where(wl > orig / lo, inv / fac, inv)
-    mid = (wl <= orig / lo) & (wl >= orig / hi)
-    return torch.where(mid, (1 - smooth) * inv / fac + smooth * inv, out)
-
-
-INV = llama3_inv_freq()
-
-
-def cos_sin(pos):
-    ang = pos.double()[:, None] * INV[None]
-    emb = torch.cat([ang, ang], -1)
-    return emb.cos().float(), emb.sin().float()
-
-
-def encode(x, cbs, mu, sd, level):
-    """x [T, Hkv, D] -> list of recons after stage 1..level (greedy residual, 'p' format), CPU."""
-    T = x.shape[0]
-    xs = ((x - mu) / sd).permute(1, 0, 2).reshape(HKV, T * (D // d), d)
-    r, acc, outs = xs.clone(), 0, []
-    for s in range(level):
-        cb = cbs[s].float()
-        cn = (cb * cb).sum(-1)
-        c = torch.empty(r.shape[:2], dtype=torch.long)
-        for i in range(0, r.shape[1], 1 << 16):
-            c[:, i:i + (1 << 16)] = (cn[:, None] - 2 * torch.bmm(r[:, i:i + (1 << 16)], cb.transpose(1, 2))).argmin(-1)
-        sel = torch.gather(cb, 1, c[..., None].expand(-1, -1, d))
-        acc = acc + sel
-        r = r - sel
-        outs.append(acc.reshape(HKV, T, D).permute(1, 0, 2) * sd + mu)
-    return outs
+# llama3_inv_freq / INV / cos_sin (specrq/train/data.py) and encode (specrq/train/quality.py) moved unchanged
+# (restructure step 2d); re-exported here (cb_quality, export_cb, cheap.py import cos_sin from this module).
+from specrq.train.data import INV, cos_sin, llama3_inv_freq  # noqa: E402,F401
+from specrq.train.quality import encode  # noqa: E402,F401
 
 
 def band_of_dims():
