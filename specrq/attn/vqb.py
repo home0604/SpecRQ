@@ -37,7 +37,9 @@ the template: OPT_TPL[<template>] (driver --vqb_key <template>=KEY), else OPT["k
 template, else default_key(template, device): the device key of configs/defaults.toml kernel.sm_<cc> (d4K256; other
 devices: the sm_89 key) with D / LK / S / LK2 of the template and RK = RV = 128 / entry bytes (AG2), or AG 0 with RK = RV
 halved until the smem fits the device (LIM_SMEM). Split count: tuned among OPT["splits"] (kernel.splits), chunk = range
-/ splits rounded up to 16 SUB NW tokens.
+/ splits rounded up to 16 SUB NW tokens. OPT["splits_mode"] (kernel.splits_mode, default "wave" since 2026-12-04; driver
+--vqb_splits wave / pow2) "wave": also the wave-based splits of vq_wave_splits (grid B Hkv s about w x SMs x b blocks, w 1..4, b 1..resident blocks per
+SM, floor and ceil, plus 1 / 2 / 3, at most 64); the default ("pow2") tries OPT["splits"] only.
 Build: torch extensions under paths.vqb_build (CUDA_HOME = $VQB_CUDA_HOME, else the first existing of host.cuda_home and
 kernel.cuda_home_search; MAX_JOBS = $L4_JOBS or host.compile_jobs); rank 0 first. selftest(): the kernel path vs an
 fp32 reference of the same codes on synthetic ragged data (the e2e driver runs it before the model loads).
@@ -72,7 +74,8 @@ BLK = 128
 # NW 8, smem 98,336 B <= 99 KB; the 4090 e11ax best (ax4090) is OC2 RK4 below)
 KEYS = {tuple(v["cc"]): v["key"] for k, v in CFG["kernel"].items() if k.startswith("sm_")}
 KEY_4090_AX = "D4_LK8_S1_NW8_STG2_SUB2_RK4_RV4_MB128_LD0_LZ1_JS1_IL0_A320_TF1_QP1_RS1_PS0_FC0_SC1_E01_OC2"
-OPT = {"key": None, "splits": list(CFG["kernel"]["splits"])}
+OPT = {"key": None, "splits": list(CFG["kernel"]["splits"]),
+       "splits_mode": CFG["kernel"].get("splits_mode", "pow2")}  # "wave" (default config) | "pow2": see the module doc
 SELFTEST = {}  # last selftest() record, or {"<tag>:L<k>": record} per template (set by the driver; copied into the tune record)
 parse_key, rg_cfg, rg_key = VK.parse_key, VK.rg_cfg, VK.rg_key
 OPT_TPL = {}  # template name (VK.tpl_name) -> l4 key; wins over OPT["key"] / default_key for that template
@@ -504,6 +507,33 @@ class Fmt:
 
 
 # -------------------------------------------------------------------------------------------------------- draft
+# per-SM limits for the resident-block count of the wave splits: smem per SM (bytes, incl. 1 KB reserved per block),
+# threads, blocks; 64 K registers in 256-register warp units (CUDA occupancy rules; A100 / H100-H200 / Ada)
+SM_LIM = {(8, 0): (164 * 1024, 2048, 32), (8, 6): (100 * 1024, 1536, 16), (8, 9): (100 * 1024, 1536, 24),
+          (9, 0): (228 * 1024, 2048, 32)}
+
+
+def blocks_per_sm(nw, regs, smem, cc):
+    """resident blocks per SM of a kernel with nw warps, regs registers per thread and smem dynamic bytes per block"""
+    sm_b, thr, nblk = SM_LIM.get(tuple(cc), SM_LIM[(8, 0)])
+    wr = -(-regs * 32 // 256) * 256
+    by_r = 65536 // (wr * nw) if regs else nblk
+    return max(1, min(by_r, sm_b // (smem + 1024), thr // (nw * 32), nblk))
+
+
+def vq_wave_splits(B, hkv, nvq, unit, bps, sms, smax_cap=64):
+    """--vqb_splits wave: splits s with B Hkv s about w x SMs x b blocks (w = 1, 2, 3, 4; b = 1 .. bps resident blocks per
+    SM; floor and ceil), plus 1, 2, 3; at most smax_cap and at least one tile group (unit tokens) per chunk. b < bps
+    matters at small B Hkv (32k B1: best 26-27 splits = 2 x 108 blocks at 3 blocks / SM; E13 vq_splits kernel sweep)."""
+    ss = {1, 2, 3}
+    for b in range(1, max(1, bps) + 1):
+        for w in (1, 2, 3, 4):
+            tgt = w * sms * b
+            ss |= {max(1, tgt // (B * hkv)), max(1, -(-tgt // (B * hkv)))}
+    smax = min(smax_cap, max(1, -(-nvq // unit)))
+    return sorted(s for s in ss if s <= smax)
+
+
 def vq_candidates(nvq, unit, splits):
     out = set()
     for s in splits:
@@ -647,7 +677,18 @@ class VQB(AttentionBackend):
         res = {}
         bf_c = T.bf_candidates(B, hkv, nb)
         vq_c = vq_candidates(nvq, self.unit, OPT["splits"])
-        v0 = vq_c[len(vq_c) // 2]
+        v0 = vq_c[len(vq_c) // 2]  # the VQ plan of the bf16 phase (same in both modes)
+        wave = None
+        if OPT.get("splits_mode", "pow2") == "wave":  # kernel.splits_mode: the pow2 candidates plus the wave-based ones
+            ka = kernel_attr(self.ext, self.cfg)
+            cc = tuple(torch.cuda.get_device_capability())
+            sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+            bps = blocks_per_sm(self.cfg["NW"], ka["regs"], ka["smem"], cc)
+            ws = vq_wave_splits(B, hkv, nvq, self.unit, bps, sms)
+            v_pow2 = vq_c
+            vq_c = sorted(set(vq_c) | set(vq_candidates(nvq, self.unit, ws)))
+            wave = {"sms": sms, "blocks_per_sm": bps, "regs": ka["regs"], "smem": ka["smem"], "B_x_Hkv": B * hkv,
+                    "nvq": nvq, "wave_splits": ws, "pow2_cands": v_pow2, "cands": vq_c}
         best = T.search(bf_c, vq_c, v0, timeit, res, True)
         f = self.fmt
         gen_enc = not (f.legacy and ENC["impl"] != "cudag")
@@ -661,6 +702,10 @@ class VQB(AttentionBackend):
             "cfg": {"hash": CFG_HASH, "resolved": CFG},
             "format": f"{f.describe()}, post-RoPE K/V, 128-token block mean (block 0 w/o 16 sinks), "
             "sinks [0,16) + window [min(qpos+1-R, cend), qpos] bf16, coded region [16, min(qpos+1-R, cend))"}}
+        if wave is not None:  # wave mode only (pow2 records as before)
+            wave["chosen"] = best[1][1]
+            info["vqb"]["splits_mode"] = "wave"
+            info["vqb"]["vq_wave"] = wave
         return best[1], info
 
     def memory_bytes(self):

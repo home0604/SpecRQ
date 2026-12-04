@@ -9,6 +9,9 @@ the e2e_real CLI plus
                            (specrq.attn.vqb.default_key: configs/defaults.toml kernel.sm_90 / kernel.sm_89 for d4K256)
   --vqb_key TPL=KEY[,TPL=KEY ..]   per template (e.g. d8K256=..., d8K256+K16=...; may be repeated)
   --vqb_splits 1 2 4 ..    VQ split counts tried by the tuner (default kernel.splits)
+  --vqb_splits wave|pow2   VQ split candidate mode (default kernel.splits_mode = wave: kernel.splits plus wave-based splits,
+                           grid ~ w x SMs x resident blocks, w 1-4; vqb.py); pow2 = kernel.splits only (the pre-2026-12-04
+                           behaviour); a numeric list also means pow2 mode with exactly those splits
   selftest                 the vqb kernel path vs an fp32 reference on synthetic ragged data, on every rank before the
                            model loads, once per (tag, k) of the vqb configs in --configs (none: the h4o4 one, as
                            before); failure aborts ('[vqb] selftest ...' log lines, draft_tune.vqb.selftest)
@@ -157,11 +160,16 @@ def main():
         del argv[i:i + 2]
     if "--vqb_splits" in argv:
         i = argv.index("--vqb_splits")
-        j = i + 1
-        while j < len(argv) and argv[j].isdigit():
-            j += 1
-        OPT["splits"] = [int(x) for x in argv[i + 1:j]]
-        del argv[i:j]
+        if i + 1 < len(argv) and argv[i + 1] in ("wave", "pow2"):  # candidate mode (default kernel.splits_mode)
+            OPT["splits_mode"] = argv[i + 1]
+            del argv[i:i + 2]
+        else:  # an explicit split list: exactly those splits (pow2 mode, as before 2026-12-04)
+            j = i + 1
+            while j < len(argv) and argv[j].isdigit():
+                j += 1
+            OPT["splits"] = [int(x) for x in argv[i + 1:j]]
+            OPT["splits_mode"] = "pow2"
+            del argv[i:j]
     import weakref
     orig_attn = L.Attn
 
@@ -184,7 +192,8 @@ def main():
                 OPT["key"] = KEYS.get(tuple(torch.cuda.get_device_capability()))
             M.log(f"[vqb] cfg {CFG_HASH} profile {CFG['_meta']['profile']} preset {CFG['_meta']['preset']} "
                   f"key {OPT['key']} enc {ENC['impl']} plan_cache {os.environ.get('VQB_PLAN_CACHE') or CFG['kernel']['plan_cache'] or '-'}"
-                  + (f" keys {VQ.OPT_TPL}" if VQ.OPT_TPL else "") + (f" tag keys {VQ.OPT_TAG}" if VQ.OPT_TAG else ""))
+                  + (f" keys {VQ.OPT_TPL}" if VQ.OPT_TPL else "") + (f" tag keys {VQ.OPT_TAG}" if VQ.OPT_TAG else "")
+                  + f" vq splits {OPT.get('splits_mode', 'pow2')}")
             recs = {}
             for tag, lv in (tpls or [("h4o4", 1)]):
                 t0 = time.time()

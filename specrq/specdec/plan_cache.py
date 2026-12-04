@@ -9,7 +9,7 @@ Key: device, world size, M, B, T, prompt lengths, draft name ('target' for the v
 broadcasts (all ranks use one plan). The tune info gets plan_cache = hit / miss and the key; on a hit the original
 tune info is returned.
 Guard (2026-12-04): new entries of the call sites the opt-in FlashInfer path can take (M = 1 target / AR step and
-SnapKV-kind draft steps) record the --bf16_attn mode they were tuned with (bf16_attn = null / fi / fi_force); a hit whose
+SnapKV-kind draft steps; since 2026-12-04 also drafts with fi_capable: w4full, fp8kv) record the --bf16_attn mode they were tuned with (bf16_attn = null / fi / fi_force); a hit whose
 recorded mode differs from this process's raises instead of being used (a FlashInfer plan in a run without --bf16_attn
 would launch zero bf16 splits; an 'ours' plan of a 'fi' run would bypass fi_force). Keys are unchanged, so runs of
 different modes need their own cache file for those entries (the other entries - VQ drafts, verify - do not depend on
@@ -58,7 +58,8 @@ def cached_tune(inner, path):
         dist.broadcast_object_list(obj, src=0)
         hit = obj[0]
         mode = _fi_mode()
-        fi_dep = M == 1 and (draft is None or getattr(draft, "kind", None) == "snapkv")  # = fi_e2e.handles
+        fi_dep = M == 1 and (draft is None or getattr(draft, "kind", None) == "snapkv"
+                             or bool(getattr(draft, "fi_capable", False)))  # = fi_e2e.handles
         if hit is not None and fi_dep and (hit.get("bf16_attn", mode) != mode or
                                            (mode is None and "bf16_attn" not in hit and _tup(hit["plan"])[0] == (0, 0))):
             raise RuntimeError(f"plan cache {path}: entry {key} was tuned with bf16_attn={hit.get('bf16_attn')}, this "

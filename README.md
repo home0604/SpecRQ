@@ -93,6 +93,9 @@ e2e(`--configs <이름>:<γ>`)와 τ(`--drafts <이름>`)에 같은 이름을 �
 | `ar`, `full`, `bf16` | target의 bf16 전체 attention (AR 기준, 검증) | |
 | `snapkv<W>` | prompt 마지막 32개 query의 attention 점수로 KV head마다 W − 32토큰을 고르고, 마지막 32토큰과 생성 토큰은 그대로 둠 | SnapKV ([arXiv 2404.14469](https://arxiv.org/abs/2404.14469)) |
 | `snapkvc<W>` | `snapkv<W>`와 같은 선택이지만, 고른 토큰과 window를 연속 버퍼로 복사해 읽음 (FlashInfer page 64 / 우리 kernel 연속 구간). τ는 `snapkv<W>`와 같음 | 이 연구 (baseline 변형) |
+| `w4full` | KV 압축 없음: INT4 draft weight + target의 bf16 KV 그대로 (weight만 양자화한 draft) | baseline |
+| `fp8kv[+r<R>]` | target KV의 fp8 (e4m3) 사본을 draft가 읽음 (FlashInfer fp8 decode) | baseline |
+| `kvq<b>g<G>+r<R>` | KIVI식 scalar KV 사본 (key 채널별, value 토큰별, 그룹 G, b = 4 / 2 bit), Triton kernel | KIVI ([arXiv 2402.02750](https://arxiv.org/abs/2402.02750)) 방식 baseline |
 | `stream<W>` | sink 16토큰 + prompt 마지막 W − 16토큰, 생성 토큰은 계속 추가 (MagicDec의 draft) | StreamingLLM ([arXiv 2309.17453](https://arxiv.org/abs/2309.17453)), MagicDec ([arXiv 2408.11049](https://arxiv.org/abs/2408.11049)) |
 | `vqp<tag>b128kvL<k>+r<R>` | block 평균 VQ draft. codebook 파일 `cb_<tag>.pt`(d, K, stage 수는 파일에서 읽음), sink 16 + 최근 R토큰 bf16. 보고 설정은 `vqph4o4b128kvL1+r128` | 이 연구 ([docs/method.md](docs/method.md), kernel `specrq/attn/csrc/vqgen_l4.cuh`) |
 | `hyb<W>p[L<k>]` | SnapKV로 고른 W토큰은 bf16, 나머지 prompt는 RQ-k code | 이 연구 (이전 형식) |
@@ -234,6 +237,19 @@ gov_report, 생성 256토큰, INT4 draft weight, all-active 집계, 설정마다
 | --- | --- | --- | --- |
 | 32k B1 | 1.12–1.16 | 1.21–1.25 | 1.57–1.59 |
 | 32k B4 | 1.08–1.10 | 1.14–1.16 | 1.70–1.72 |
+
+**KV bit에 따른 draft 비교 (32k, AR 대비, 각자 최선 γ, 2 prompt 묶음 평균).** 모두 같은 INT4 draft weight입니다.
+
+| draft | batch 1 | batch 4 |
+| --- | --- | --- |
+| VQ 2 bit (공동 선택 kernel, 학습 codebook) | 1.58 | 1.71 |
+| KV 압축 없음 (`w4full`) | 1.52 | 1.23 |
+| fp8 KV | 1.63 | 메모리 부족 |
+| INT4 KV (KIVI식, 그룹 32) | 1.62 | 메모리 부족 |
+| INT2 KV (KIVI식, 그룹 32) | 1.51 | 1.24 |
+| SnapKV-4096 / StreamingLLM-512 | 1.39 / 1.28 | 1.57 / 1.48 |
+
+batch 1에서는 거의 원본에 가까운 KV(fp8, INT4)가 VQ와 비슷하거나 빠르고, batch 4에서는 압축하지 않은 KV와 INT2가 크게 느려지며 fp8·INT4 사본은 A100 40GB에 들어가지 않습니다. vLLM·FlashInfer에는 INT2/INT4 KV kernel이 없어 scalar baseline은 모두 자체 구현입니다.
 
 범위는 prompt 묶음 2개의 최소–최대입니다. 위 문맥 길이 표는 "step마다 둘 중 빠른 쪽"으로 잰 값이라 이 표와 1–3 % 다를 수 있습니다.
 

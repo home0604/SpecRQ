@@ -138,6 +138,9 @@ model_cell = "LB-Cite gov_report 32k"
 encoder = "cuda"              # VQB_ENC default: cuda | v2 | v1
 plan_cache = ""               # VQB_PLAN_CACHE default ("" = off; the runner sets it from e2e.plan_cache_file)
 splits = [1, 2, 4, 8, 16, 32] # --vqb_splits default
+splits_mode = "wave"          # VQ split candidates of the vqb tuner: "wave" = splits + wave-based (grid ~ w x SMs x resident
+                              # blocks, specrq.attn.vqb.vq_wave_splits; E13 vq_splits 2026-12-04), "pow2" = splits only
+                              # (--vqb_splits pow2 / a numeric --vqb_splits list)
 cuda_home_search = ["${paths.cuda_local}", "/usr/local/cuda-12.9"]   # after VQB_CUDA_HOME and host.cuda_home
 
 [kernel.sm_90]

@@ -6,6 +6,9 @@ make(name, m, st, cb=None) builds a backend from a config name (the names of the
   snapkvc<W>                  select.CompactSelection SnapKV-W, selected tokens compacted into a contiguous buffer
   hyb<W>p[L<k>]               rq.Hybrid               SnapKV set bf16 + RQ-k codes for the rest of the prompt
   vqpL<k>+r<R>                rq.RQDraft              old 'p'-format RQ draft (lut_rag / p3 / vqmma kernels)
+  w4full                      full.W4Full             draft reading the target's full bf16 KV (weights-only draft)
+  fp8kv[s1][+r<R>]            fp8kv.Fp8KV             e4m3 copy of the target KV (calibrated / scale-1 scales)
+  kvq<b>[g<G>][+r<R>]         kvq.KVQ                 KIVI-style scalar INT<b> KV (post-RoPE K per channel, V per token)
   vqp<tag>b128kvL<k>+r<R>     vqb.VQB                 block-mean VQ draft (vqgen_l4 kernel); template (d 4 / 8, K <= 256,
                                                       1 / 2 stages) from the codebook file, e.g. the reported d4 K256
 register(cls) adds a backend class (cls.matches(name) -> bool, cls(name, m, st, cb=None)); later registrations win.
@@ -25,8 +28,9 @@ import importlib.util
 import os
 import sys
 
-_BUILTIN = [("full", "FullAttention"), ("select", "Selection"), ("select", "CompactSelection"), ("rq", "Hybrid"),
-            ("rq", "RQDraft"), ("vqb", "VQB")]
+_BUILTIN = [("full", "FullAttention"), ("full", "W4Full"), ("select", "Selection"), ("select", "CompactSelection"),
+            ("rq", "Hybrid"), ("rq", "RQDraft"), ("vqb", "VQB"), ("fp8kv", "Fp8KV"),
+            ("kvq", "KVQ")]
 _EXTRA = []
 
 

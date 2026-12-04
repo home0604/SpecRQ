@@ -5,6 +5,12 @@ our bf16 cache, for the M = 1 bf16 attention steps of the real e2e harness (expe
   (c) StreamingLLM draft step   : sinks [0, 16) + [P - W + 16, P - 32) + window [P - 32, qpos] (same index-list path)
   (d) compacted SnapKV draft step (snapkvc<W>, 2026-12-04): rows [0, qpos + coff] of the draft's contiguous buffer ckv
       (selected tokens + window + generated tokens), page 64 like the AR step
+  (e) drafts that set fi_capable (E13 baselines, 2026-12-04):
+      w4full : the draft reads the full target cache: its steps (d = None) take the AR path (a) as they are
+      fp8kv  : (no bf16 window) rows [0, qpos] of the draft's e4m3 copy buf [NL, 2, B, Hkv, T, D], page 64,
+               kv_data_type float8_e4m3fn; the new token's K / V are written as e4m3 and q gets the per-channel K scale
+               folded in (specrq.attn.fp8kv.append8, one Triton kernel), the output is multiplied by the per-channel V
+               scale after FlashInfer (one elementwise kernel)
 Verify (M = gamma + 1), VQ / hyb drafts keep our kernels.
 
 Layout (zero copy, = experiments/38_flashinfer_base 'bh<p>' views): one FlashInfer request per (seq, kv-head) with 1 kv
@@ -136,7 +142,7 @@ def fws(dev):
 
 
 def handles(M, draft):
-    return M == 1 and (draft is None or draft.kind == "snapkv")
+    return M == 1 and (draft is None or draft.kind == "snapkv" or bool(getattr(draft, "fi_capable", False)))
 
 
 def is_fi(plan):
@@ -152,13 +158,15 @@ class Handler:
         B, hkv, G = st.B, m.hkv, m.G
         self.B, self.hkv, self.G, self.R = B, hkv, G, B * hkv
         self.ar = d is None
+        self.fp8 = (not self.ar) and getattr(d, "kind", None) == "fp8kv"  # fp8kv (R = 0): e4m3 copy d.buf, rows [0, qpos]
+        assert not self.fp8 or d.R == 0, "FlashInfer path: fp8kv without a bf16 window only"
         self.compact = (not self.ar) and bool(getattr(d, "compact", False))  # snapkvc<W>: contiguous buffer d.ckv
-        self.page = 64 if (self.ar or self.compact) else 1
+        self.page = 64 if (self.ar or self.compact or self.fp8) else 1
         T = st.T
         assert T % 64 == 0
         dev = st.tc.device
-        if self.ar:
-            self.cap_r, nli = T // 64, 1
+        if self.ar or self.fp8:
+            self.cap_r, nli = (T if self.ar else d.T8) // 64, 1
             self.nsel_b = [0] * B
         else:
             # one nidx per sequence (= min(W - 32, P - 32) for SnapKV, W - 32 for StreamingLLM), the same in every layer
@@ -206,8 +214,8 @@ class Handler:
         ahead of the GPU) is accumulated separately in self.wait_s."""
         t0 = time.perf_counter()
         q = np.asarray(qpos, dtype=np.int64)
-        if self.ar or self.compact:
-            cnt = q + 1 if self.ar else self.nsel_np + (q + 1 - self.Pm32)  # compact: rows [0, qpos + coff]
+        if self.ar or self.compact or self.fp8:
+            cnt = q + 1 if (self.ar or self.fp8) else self.nsel_np + (q + 1 - self.Pm32)  # compact: rows [0, qpos + coff]
             npg = (cnt + 63) // 64
             last = cnt - 64 * (npg - 1)
         else:
@@ -223,7 +231,8 @@ class Handler:
         np.cumsum(np.repeat(npg, self.hkv), out=self.indptr_np[1:])
         self.last_np[:] = np.repeat(last, self.hkv)
         self.w.plan(self.indptr_h, self.empty, self.last_h, self.G, 1, self.E.D, self.page, q_data_type=torch.bfloat16,
-                    kv_data_type=torch.bfloat16, sm_scale=1.0 / LOG2E, non_blocking=True)
+                    kv_data_type=torch.float8_e4m3fn if self.fp8 else torch.bfloat16, sm_scale=1.0 / LOG2E,
+                    non_blocking=True)
         if self.plan_info is None:
             self.plan_info = list(self.w._plan_info)
         else:
@@ -242,10 +251,10 @@ class Handler:
         """in graph, after Attn.prep set qpos: page index lists of this step (all layers)."""
         d, st = self.a.d, self.a.st
         grid = (self.nli, self.R, triton.cdiv(self.cap_r, BLK))
-        if self.ar or self.compact:
+        if self.ar or self.compact or self.fp8:
             _fill_idx[grid](self.indptr_d, self.indptr_d, self.indptr_d, self.indptr_d, self.idx, 0, 0, 0,
-                            self.idx.stride(0), (st.T if self.ar else d.Tc) // 64, HKV=self.hkv, BLK=BLK, HAS_SEL=False,
-                            num_warps=4)
+                            self.idx.stride(0), (st.T if self.ar else (d.T8 if self.fp8 else d.Tc)) // 64, HKV=self.hkv,
+                            BLK=BLK, HAS_SEL=False, num_warps=4)
         else:
             _fill_idx[grid](self.indptr_d, d.idx, d.nidx, st.Pm32, self.idx, d.idx.stride(0), d.idx.stride(2),
                             d.nidx.stride(0), self.idx.stride(0), st.T, HKV=self.hkv, BLK=BLK, HAS_SEL=True,
@@ -253,8 +262,10 @@ class Handler:
 
     def __call__(self, qkv, l):
         a, E, m = self.a, self.E, self.a.m
-        tcl = a.d.ckv[l] if self.compact else a.st.tc[l]
         assert a.M == 1
+        if self.fp8:
+            return self._call_fp8(qkv, l)
+        tcl = a.d.ckv[l] if self.compact else a.st.tc[l]
         _append_q[(qkv.shape[0], self.hkv, 3)](qkv, tcl, self.q, m.inv, a.qpos, a.d.coff if self.compact else a.qpos,
                                               qkv.stride(0), tcl.stride(0),
                                               tcl.stride(1), tcl.stride(2), tcl.stride(3), E.D ** -0.5 * LOG2E,
@@ -270,6 +281,28 @@ class Handler:
             out.view(self.R, self.G, D), None, MaskMode.NON_CAUSAL.value, TensorLayout["HND"].value, -1, None, None,
             self.alibi, 0.0, 1.0 / LOG2E, 1.0, 1e4)
         if out is not a.out:  # fp16 draft (--draft_fp16): the o-proj Marlin input buffer
+            a.out.copy_(out)
+        return a.out
+
+
+    def _call_fp8(self, qkv, l):
+        """fp8kv: e4m3 K / V of the new token into d.buf[l] at qpos, q with the K scale folded in (append8), FlashInfer
+        fp8 decode over buf rows [0, qpos] (page 64), output times the V scale"""
+        from specrq.attn import fp8kv as F8
+        a, E, m, d = self.a, self.E, self.a.m, self.a.d
+        F8.append8(qkv, d.buf[l], d.sc[l], m.inv, a.qpos, 1, m.hq, qo=self.q, qk_scale=E.D ** -0.5 * LOG2E)
+        p, D = self.page, E.D
+        k = d.buf[l, 0].view(torch.float8_e4m3fn).view(-1, 1, p, D)
+        v = d.buf[l, 1].view(torch.float8_e4m3fn).view(-1, 1, p, D)
+        out = a.out if a.out.dtype == torch.bfloat16 else self.o
+        w = self.w
+        w._cached_module.paged_run(
+            w._float_workspace_buffer, w._int_workspace_buffer, w._plan_info, self.q.view(self.R, self.G, D), k, v,
+            w._qo_indptr_buf, self.indptr_d, self.idx[0], self.last_d,
+            out.view(self.R, self.G, D), None, MaskMode.NON_CAUSAL.value, TensorLayout["HND"].value, -1, None, None,
+            self.alibi, 0.0, 1.0 / LOG2E, 1.0, 1e4)
+        out.view(self.R, self.G, D).mul_(d.sc[l, 1].view(self.R, 1, D))
+        if out is not a.out:
             a.out.copy_(out)
         return a.out
 
@@ -438,6 +471,7 @@ def info():
     return {"flashinfer": flashinfer.__version__, "api": "BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=True, "
             "use_cuda_graph=True), paged_run called directly with our output buffer", "layout": "HND zero-copy views: "
             "AR page 64 (bh64_tc), SnapKV / StreamingLLM page 1 + index list (bh1_gather_tc), compacted SnapKV "
-            "(snapkvc) page 64 over the draft's contiguous buffer",
+            "(snapkvc) page 64 over the draft's contiguous buffer; w4full = the AR path; fp8kv page 64 over its e4m3 "
+            "copy (kv_data_type float8_e4m3fn, K scale folded into q, V scale on the output)",
             "q": "rotated + pre-scaled by D^-0.5*log2e (bf16, = our kernel), sm_scale 1/log2e",
             "float_ws_MB": FWS_BYTES / 2 ** 20, "int_ws_MB": IWS_BYTES / 2 ** 20, "stats": dict(STATS)}

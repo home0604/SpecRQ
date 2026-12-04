@@ -20,7 +20,12 @@ Draft names (old spec strings, unchanged; an optional '@<src>' weight-source suf
                      tau codes every position <= i - R (block means over whole blocks incl. not-yet-verified tokens);
                      e2e vqb codes a block only once it is complete and verified (attn/vqb.py "vs tau")
   kivi<b>[g<g>][+r<R>]  KIVI-like scalar baseline (pre-RoPE K, or post-RoPE with OPTS["kivi_post"]); 16 sinks bf16
+                     (spec key "post" overrides the option: the e2e backend kvq<b>g<G>+r<R> maps to post-RoPE kivi)
   hyb<B><fmt>L<k>    SnapKV set and window bf16, every other position VQ-k        e2e hyb<B>p[L<k>]
+  {"kind": "fp8kv", "scale": "cal" | "one", "R": R}   (no tau name; the spec of e2e fp8kv[s1][+r<R>], specrq/attn/fp8kv.py)
+                     every position e4m3 fake-quantised (bf16-rounded K / V, per (layer, kv-head, channel) scale absmax of
+                     the prompt positions / 448, or 1.0); R = 0: the draft's own in-round K / V e4m3 too; R > 0: 16 sinks
+                     and the R most recent positions bf16 (as vq..+r<R>)
 Formats: CB (codebook files of the base formats; mv_common.CB is this dict), POST (formats whose K codes are post-RoPE),
 register_tag (V12_TAGS), register_block / register_px / register_clus (E44_BMU / E11_PX / E44_CLUS), FACTORIES (external
 quantizers, e.g. CommVQ 'cv' / GSRQ 'g' registered by experiments/26_magicvq/mv_common.py).
@@ -414,15 +419,15 @@ class KiviView(View):
 
     def __init__(self, name, spec, q=None):
         super().__init__(name, spec, q)
-        self.post = OPTS["kivi_post"]
+        self.post = spec.get("post", OPTS["kivi_post"])  # spec "post" (e2e kvq backends: True) wins over the run option
 
     @property
     def group(self):
-        return ("kivi", self.spec["bits"], self.spec["group"])
+        return ("kivi", self.spec["bits"], self.spec["group"], self.post)
 
     def reference_kv(self, lc, ctx):
         s = self.spec
-        Kc, Vc = ctx[("kivi", s["bits"], s["group"])]
+        Kc, Vc = ctx[("kivi", s["bits"], s["group"], self.post)]
         return _recent(lc, Kc, Vc, s.get("R", 0))
 
 
@@ -449,7 +454,50 @@ class HybView(View):
         return lambda m: [(hk, hv, lc.m_le(m))]
 
 
-VIEWS = {c.kind: c for c in (ExactView, TopkView, SnapView, EvictView, VQView, KiviView, HybView)}
+E4MAX = 448.0
+
+
+def fp8_scales(lc, mode):
+    """dequant scales [Hkv, D] of K (post-RoPE) / V of this layer (cached on lc): absmax over the prompt positions [0, P)
+    of the bf16-rounded KV / 448 (e2e fp8kv.build), or 1.0"""
+    key = "_fp8_sc_" + mode
+    if not hasattr(lc, key):
+        if mode == "one":
+            one = torch.ones(lc.Kx.shape[1:], device=lc.Kx.device)
+            sc = (one, one)
+        else:
+            sc = tuple((x[:lc.P].bfloat16().float().abs().amax(0) / E4MAX).clamp(min=2.0 ** -30) for x in (lc.Kx, lc.Vx))
+        setattr(lc, key, sc)
+    return getattr(lc, key)
+
+
+def fp8_fake(x, sc):
+    """e4m3 fake quantisation of the bf16-rounded x with dequant scale sc (broadcast over the last two dims)"""
+    return (x.bfloat16().float() / sc).clamp(-E4MAX, E4MAX).to(torch.float8_e4m3fn).float() * sc
+
+
+class Fp8View(View):
+    """e2e fp8kv[s1][+r<R>]: the e4m3 copy of the target KV (scales from the prompt KV), own in-round K / V e4m3 when R = 0
+    (the e2e draft writes them into its e4m3 copy), bf16 otherwise (window)"""
+    kind = "fp8kv"
+
+    @property
+    def group(self):
+        return ("fp8kv", self.spec["scale"], bool(self.spec.get("R", 0)))
+
+    def own_kv(self, lc, ks, ksr, vs):
+        if self.spec.get("R", 0):
+            return ksr, vs
+        sk, sv = fp8_scales(lc, self.spec["scale"])
+        return fp8_fake(ksr, sk), fp8_fake(vs, sv)
+
+    def reference_kv(self, lc, ctx):
+        s = self.spec
+        Kc, Vc = ctx[("fp8kv", s["scale"], bool(s.get("R", 0)))]
+        return _recent(lc, Kc, Vc, s.get("R", 0))
+
+
+VIEWS = {c.kind: c for c in (ExactView, TopkView, SnapView, EvictView, VQView, KiviView, HybView, Fp8View)}
 
 
 def register_view(kind, cls):
@@ -500,10 +548,19 @@ def kivi_context(key, lc, views):
         kq = kivi_fake(Kpre, b, 0, gsz)
     kq[:SINKS] = Kpre[:SINKS]
     vq = kivi_fake(Vx, b, 1, gsz); vq[:SINKS] = Vx[:SINKS]
-    return {("kivi", b, gsz): (rp(kq, c, s), vq)}
+    return {key: (rp(kq, c, s), vq)}
 
 
-CONTEXTS = {"vq": vq_context, "kivi": kivi_context}
+def fp8_context(key, lc, views):
+    """e4m3 fake-quantised K (post-RoPE) / V of positions [0, Tt); with a bf16 window (key[2]) the 16 sinks stay exact"""
+    sk, sv = fp8_scales(lc, key[1])
+    kq, vq = fp8_fake(lc.Kx, sk), fp8_fake(lc.Vx, sv)
+    if key[2]:
+        kq[:SINKS], vq[:SINKS] = lc.Kx[:SINKS], lc.Vx[:SINKS]
+    return {key: (kq, vq)}
+
+
+CONTEXTS = {"vq": vq_context, "kivi": kivi_context, "fp8kv": fp8_context}
 
 
 def group_context(key, lc, views):

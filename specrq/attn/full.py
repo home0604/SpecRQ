@@ -58,3 +58,23 @@ class FullAttention(AttentionBackend):
     @classmethod
     def reference_kv(cls, name):
         return "exact"
+
+
+class W4Full(FullAttention):
+    """w4full (E13 baselines, 2026-12-04): a DRAFT that reads the target's full bf16 KV (no KV compression), so the only
+    draft approximation is its weights (INT4 Marlin with --draft_w4, as every other draft). Same steps as the target's
+    M = 1 attention (all positions [0, qpos] of the target cache; the draft's own rows are appended to it and overwritten
+    by the verify); no draft structures, no extra memory, no per-round work. A separate name from 'ar' so its plans and
+    records are its own (plan cache key 'w4full'). fi_capable: with --bf16_attn the FlashInfer path takes its M = 1 steps
+    exactly as the AR step (page 64 over the target cache, experiments/39_fi_e2e). tau view: exact."""
+    kind = "w4full"
+    is_target = False
+    fi_capable = True
+
+    @classmethod
+    def matches(cls, name):
+        return name == "w4full"
+
+    def describe(self):
+        return {"name": self.name, "kind": self.kind,
+                "window": "all positions, the target's bf16 cache (draft weights from --draft_w4; no extra KV)"}
