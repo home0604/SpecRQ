@@ -76,6 +76,8 @@ OPT = {"key": None, "splits": list(CFG["kernel"]["splits"])}
 SELFTEST = {}  # last selftest() record, or {"<tag>:L<k>": record} per template (set by the driver; copied into the tune record)
 parse_key, rg_cfg, rg_key = VK.parse_key, VK.rg_cfg, VK.rg_key
 OPT_TPL = {}  # template name (VK.tpl_name) -> l4 key; wins over OPT["key"] / default_key for that template
+OPT_TAG = {}  # opt-in (E13 policy run, 2026-12-04): codebook tag -> l4 key ('--vqb_key @<tag>=KEY'); wins over OPT_TPL, so
+#               two configs of one template (different tags, e.g. a symlinked codebook) can run different keys in one process
 LIM_SMEM = {(9, 0): 227 * 1024, (8, 9): 99 * 1024, (8, 0): 163 * 1024}  # per-block smem opt-in (l4.py LIM)
 NAME_RE = re.compile(r"vqp([a-z0-9_]+?)b128kvL([12])\+r(\d+)")  # vqp<tag>b128kvL<k>+r<R>
 
@@ -105,8 +107,11 @@ def default_key(d, sizes, cc):
     return VK.key(c)
 
 
-def key_for(tpl, d, sizes, cc):
-    """(key, source) of a template: OPT_TPL, else OPT["key"] if it matches the template, else default_key"""
+def key_for(tpl, d, sizes, cc, tag=None):
+    """(key, source) of a template: OPT_TAG[tag], else OPT_TPL, else OPT["key"] if it matches the template, else
+    default_key"""
+    if tag is not None and tag in OPT_TAG:
+        return OPT_TAG[tag], "given:@" + tag
     if tpl in OPT_TPL:
         return OPT_TPL[tpl], "given:" + tpl
     if OPT["key"] and VK.cfg_tpl(parse_key(OPT["key"])) == tpl:
@@ -115,12 +120,17 @@ def key_for(tpl, d, sizes, cc):
 
 
 def set_keys(arg):
-    """--vqb_key value: 'KEY' -> OPT["key"]; '<tpl>=KEY[,<tpl>=KEY ..]' -> OPT_TPL (keys checked against the template)"""
+    """--vqb_key value: 'KEY' -> OPT["key"]; '<tpl>=KEY[,<tpl>=KEY ..]' -> OPT_TPL (keys checked against the template);
+    '@<tag>=KEY' items -> OPT_TAG (checked against the codebook's template when the backend is built)"""
     if "=" not in arg:
         OPT["key"] = arg
         return
     for item in arg.split(","):
         t, _, k = item.partition("=")
+        if t.startswith("@"):
+            rg_cfg(k)
+            OPT_TAG[t[1:]] = k
+            continue
         rg_cfg(k, t)
         OPT_TPL[t] = k
 
@@ -552,7 +562,7 @@ class VQB(AttentionBackend):
         cc = tuple(torch.cuda.get_device_capability())
         if OPT["key"] is None:  # the e2e_vqb driver sets it before the model loads; else the device default
             OPT["key"] = KEYS.get(cc)
-        key, self.key_src = key_for(self.fmt.tpl, self.fmt.d, self.fmt.sizes, cc)
+        key, self.key_src = key_for(self.fmt.tpl, self.fmt.d, self.fmt.sizes, cc, tag)
         self.cfg = rg_cfg(key, self.fmt.tpl)
         self.ext, self.ext_info = build([self.cfg])
         self.kkey = rg_key(self.cfg)

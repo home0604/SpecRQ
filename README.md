@@ -212,6 +212,23 @@ SPECRQ_PILE_VAL_JSONL=<pile-val>/val.jsonl $PY benchmarks/train_codebook.py coll
 
 ## 결과
 
+### A100 (40GB 1장, 코스웍 실험 E13, 2026-12-04)
+
+gov_report, 생성 256토큰, INT4 draft weight, all-active 집계, 설정마다 최선 γ, prompt 묶음 합산. AR 대비 처리량:
+
+| batch | 16k: VQ / SnapKV-4096 / StreamingLLM-512 | 32k | 64k |
+| --- | --- | --- | --- |
+| 1 | 1.52 / 1.38 / 1.20 | 1.59 / 1.44 / 1.30 | 1.57 / 1.34 / 1.33 |
+| 2 | 1.54 / 1.38 / 1.24 | 1.63 / 1.46 / 1.38 | 1.68 / 1.42 / 1.48 |
+| 4 | 1.64 / 1.42 / 1.31 | 1.72 / 1.55 / 1.49 | 메모리 부족 |
+
+- 모든 문맥 길이·batch·prompt 묶음에서 VQ가 SnapKV보다 1.08–1.22배, StreamingLLM보다 1.13–1.33배 빠릅니다. 이득은 τ에서 오고, draft step은 VQ가 더 깁니다.
+- codebook마다 최적 kernel 설정(smem 복제본 수)이 다르고, 잘못 고르면 kernel이 최대 1.38배 느려집니다. kernel을 codebook과 무관하게 먼저 정하고 남는 smem을 복제본으로 채우면(VQ-LLM 방식) 32k B4에서 VQ가 SnapKV보다 느려집니다(0.97–0.98배). 함께 고르면 1.03–1.07배입니다.
+- kernel만 보면 d4 K64가 가장 빠르지만, e2e는 τ가 높은 d4 K256(2 bit)이 이깁니다. 학습(e2e TV fine-tune)은 같은 kernel 비용에서 held-out TV를 29–39 % 줄입니다.
+- 64k는 gov_report 문서가 2개뿐이고, 문맥이 길수록 VQ 이득이 커지는 추세는 이 범위에서 보이지 않았습니다.
+
+### H200 (이전 측정)
+
 H200 e2e에서 AR 대비 1.2–1.4배이고, multi-turn task에서는 τ가 SnapKV의 최대 3배입니다. codebook 쪽 추가 이득은 검색형 task에서의 layer별 비트 배분(처리량 +13 %)뿐입니다.
 
 ### e2e 처리량 (H200, LongBench-Cite gov_report 32k)

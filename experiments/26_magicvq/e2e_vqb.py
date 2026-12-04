@@ -184,7 +184,7 @@ def main():
                 OPT["key"] = KEYS.get(tuple(torch.cuda.get_device_capability()))
             M.log(f"[vqb] cfg {CFG_HASH} profile {CFG['_meta']['profile']} preset {CFG['_meta']['preset']} "
                   f"key {OPT['key']} enc {ENC['impl']} plan_cache {os.environ.get('VQB_PLAN_CACHE') or CFG['kernel']['plan_cache'] or '-'}"
-                  + (f" keys {VQ.OPT_TPL}" if VQ.OPT_TPL else ""))
+                  + (f" keys {VQ.OPT_TPL}" if VQ.OPT_TPL else "") + (f" tag keys {VQ.OPT_TAG}" if VQ.OPT_TAG else ""))
             recs = {}
             for tag, lv in (tpls or [("h4o4", 1)]):
                 t0 = time.time()
