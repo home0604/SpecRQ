@@ -12,7 +12,8 @@ serves every round while caches grow and sequences advance by different accepted
   lut_rag    : VQ partials (CUDA, csrc/vqattn_lut_rag.cu: ragged copy of the kvq LUT kernel, chnorm folded).
   combine    : log-sum-exp merge of all SPT partial splits of one (b, kv-head, row) (the bf16 and VQ partial kernels
                write disjoint split ranges of one workspace).
-  append_kv  : RoPE + write of the M new rows' K / V into the bf16 cache at QPOS[b] + m.
+  append_kv  : RoPE + write of the M new rows' K / V into the bf16 cache at QPOS[b] + m (append_kv_at: RoPE at
+               QPOS[b] + m, written at row DST[b] + m of a compacted cache).
   rq_encode  : greedy residual VQ encode (fp32, exact argmin) of cached post-RoPE K / V (static per-channel
                standardization, calib --chnorm) at source positions SRC[b, h, j] (compact mode) or LO[b] + j (range
                mode), codes written to planes [2, S, B, Hkv, T, 16] at j (compact) or the source position (range).
@@ -363,6 +364,17 @@ def bf_partial(qkv, kc, vc, inv, ws, spt, off, splits, chunk, lo, hi, qpos, M, G
                                    (BF_NUM_STAGES if (BF_NUM_STAGES and M >= BF_NUM_STAGES_MIN_M) else 1))
 
 
+def bf_partial_draft(qkv, kc, vc, inv, ws, spt, off, splits, chunk, lo, hi, qpos, M, G, BN=64):
+    """= bf_partial without an index list (contiguous range [lo, hi)) launched with the DRAFT settings of the index-list
+    draft launches (num_stages BF_DRAFT_NUM_STAGES, never the VERIFY_TILE kernel): the compacted SnapKV draft (snapkvc<W>)"""
+    B, Hkv, T, D = kc.shape
+    OP, MP, LP, BM = ws
+    _bf_partial[(B * Hkv, splits)](qkv, kc, vc, inv, OP, MP, LP, lo, lo, lo, hi, qpos, chunk, D ** -0.5 * LOG2E,
+                                   qkv.stride(0), kc.stride(0), kc.stride(1), kc.stride(2), 0, spt, off, HKV=Hkv, G=G,
+                                   M=M, BM=BM, D=D, BN=BN, HAS_IDX=False, num_warps=4,
+                                   num_stages=BF_DRAFT_NUM_STAGES or 1)
+
+
 def combine(ws, spt, out, B, Hkv, G, M, D=128):
     OP, MP, LP, BM = ws
     ns = getattr(ws, "ns", None)
@@ -381,6 +393,35 @@ def append_kv(qkv, kvc, inv, qpos, M, Hq):
     _append[(qkv.shape[0], Hkv, 2)](qkv, kvc, inv, qpos, qkv.stride(0), kvc.stride(0), kvc.stride(1), kvc.stride(2),
                                     kvc.stride(3),
                                     HKV=Hkv, HQ=Hq, M=M, D=D, num_warps=1)
+
+
+@triton.jit
+def _append_at(QKV, KVC, INVF, QPOS, DST, sq_r, s_kv, s_b, s_h, s_t, HKV: tl.constexpr, HQ: tl.constexpr,
+               M: tl.constexpr, D: tl.constexpr):
+    """= _append (same arithmetic: RoPE angle at QPOS[b] + m), stored at row DST[b] + m of KVC (a compacted cache whose
+    row index differs from the token position, e.g. snapkvc<W>)"""
+    r = tl.program_id(0)
+    h = tl.program_id(1)
+    kv = tl.program_id(2)
+    b = r // M
+    pos = tl.load(QPOS + b) + r % M
+    dst = tl.load(DST + b) + r % M
+    dd = tl.arange(0, D)
+    src = QKV + r * sq_r + (HQ + kv * HKV + h) * D
+    x = tl.load(src + dd).to(tl.float32)
+    xp = tl.load(src + (dd + D // 2) % D).to(tl.float32)
+    ang = pos.to(tl.float32) * tl.load(INVF + dd % (D // 2))
+    isk = (kv == 0).to(tl.float32)
+    sgn = tl.where(dd < D // 2, -1.0, 1.0)
+    x = x * (isk * tl.cos(ang) + (1.0 - isk)) + isk * sgn * xp * tl.sin(ang)
+    tl.store(KVC + kv * s_kv + b * s_b + h * s_h + dst * s_t + dd, x.to(tl.bfloat16))
+
+
+def append_kv_at(qkv, kvc, inv, qpos, dst, M, Hq):
+    """= append_kv with the rows written at dst[b] + m (int32 [B]) instead of qpos[b] + m; kvc [2, B, Hkv, Tc, D]."""
+    _, B, Hkv, T, D = kvc.shape
+    _append_at[(qkv.shape[0], Hkv, 2)](qkv, kvc, inv, qpos, dst, qkv.stride(0), kvc.stride(0), kvc.stride(1),
+                                       kvc.stride(2), kvc.stride(3), HKV=Hkv, HQ=Hq, M=M, D=D, num_warps=1)
 
 
 def rq_encode(kvc, codes, cb, mu, sd, cnt, nj, src=None, lo=None):

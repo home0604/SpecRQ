@@ -92,6 +92,7 @@ e2e(`--configs <이름>:<γ>`)와 τ(`--drafts <이름>`)에 같은 이름을 �
 | --- | --- | --- |
 | `ar`, `full`, `bf16` | target의 bf16 전체 attention (AR 기준, 검증) | |
 | `snapkv<W>` | prompt 마지막 32개 query의 attention 점수로 KV head마다 W − 32토큰을 고르고, 마지막 32토큰과 생성 토큰은 그대로 둠 | SnapKV ([arXiv 2404.14469](https://arxiv.org/abs/2404.14469)) |
+| `snapkvc<W>` | `snapkv<W>`와 같은 선택이지만, 고른 토큰과 window를 연속 버퍼로 복사해 읽음 (FlashInfer page 64 / 우리 kernel 연속 구간). τ는 `snapkv<W>`와 같음 | 이 연구 (baseline 변형) |
 | `stream<W>` | sink 16토큰 + prompt 마지막 W − 16토큰, 생성 토큰은 계속 추가 (MagicDec의 draft) | StreamingLLM ([arXiv 2309.17453](https://arxiv.org/abs/2309.17453)), MagicDec ([arXiv 2408.11049](https://arxiv.org/abs/2408.11049)) |
 | `vqp<tag>b128kvL<k>+r<R>` | block 평균 VQ draft. codebook 파일 `cb_<tag>.pt`(d, K, stage 수는 파일에서 읽음), sink 16 + 최근 R토큰 bf16. 보고 설정은 `vqph4o4b128kvL1+r128` | 이 연구 ([docs/method.md](docs/method.md), kernel `specrq/attn/csrc/vqgen_l4.cuh`) |
 | `hyb<W>p[L<k>]` | SnapKV로 고른 W토큰은 bf16, 나머지 prompt는 RQ-k code | 이 연구 (이전 형식) |
@@ -226,6 +227,15 @@ gov_report, 생성 256토큰, INT4 draft weight, all-active 집계, 설정마다
 - codebook마다 최적 kernel 설정(smem 복제본 수)이 다르고, 잘못 고르면 kernel이 최대 1.38배 느려집니다. kernel을 codebook과 무관하게 먼저 정하고 남는 smem을 복제본으로 채우면(VQ-LLM 방식) 32k B4에서 VQ가 SnapKV보다 느려집니다(0.97–0.98배). 함께 고르면 1.03–1.07배입니다.
 - kernel만 보면 d4 K64가 가장 빠르지만, e2e는 τ가 높은 d4 K256(2 bit)이 이깁니다. 학습(e2e TV fine-tune)은 같은 kernel 비용에서 held-out TV를 29–39 % 줄입니다.
 - 64k는 gov_report 문서가 2개뿐이고, 문맥이 길수록 VQ 이득이 커지는 추세는 이 범위에서 보이지 않았습니다.
+
+**baseline 구현별로 나눈 비교 (32k, 2026-12-04).** AR과 SnapKV·StreamingLLM의 bf16 attention을 우리 kernel만 / FlashInfer 0.2.0만으로 따로 재고, SnapKV는 기존 배치(index로 모아 읽기)와 연속 버퍼(`snapkvc`) 두 가지를 쟀습니다. AR은 FlashInfer가 1–3 % 빠르고, SnapKV draft는 우리 kernel이 빠릅니다(FlashInfer draft는 round마다 plan을 다시 세움). 가장 빠른 SnapKV는 "연속 버퍼 + 우리 kernel"입니다.
+
+| shape | 최선 VQ / 가장 빠른 SnapKV | 최선 VQ / StreamingLLM-512 | VQ ×AR (FlashInfer AR 기준) |
+| --- | --- | --- | --- |
+| 32k B1 | 1.12–1.16 | 1.21–1.25 | 1.57–1.59 |
+| 32k B4 | 1.08–1.10 | 1.14–1.16 | 1.70–1.72 |
+
+범위는 prompt 묶음 2개의 최소–최대입니다. 위 문맥 길이 표는 "step마다 둘 중 빠른 쪽"으로 잰 값이라 이 표와 1–3 % 다를 수 있습니다.
 
 ### H200 (이전 측정)
 

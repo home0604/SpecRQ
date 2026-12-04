@@ -3,12 +3,16 @@ our bf16 cache, for the M = 1 bf16 attention steps of the real e2e harness (expe
   (a) AR target decode step     : keys [0, qpos] of every (seq, kv-head)
   (b) SnapKV draft step         : the per-(layer, seq, kv-head) selected positions + window [P - 32, qpos]
   (c) StreamingLLM draft step   : sinks [0, 16) + [P - W + 16, P - 32) + window [P - 32, qpos] (same index-list path)
+  (d) compacted SnapKV draft step (snapkvc<W>, 2026-12-04): rows [0, qpos + coff] of the draft's contiguous buffer ckv
+      (selected tokens + window + generated tokens), page 64 like the AR step
 Verify (M = gamma + 1), VQ / hyb drafts keep our kernels.
 
 Layout (zero copy, = experiments/38_flashinfer_base 'bh<p>' views): one FlashInfer request per (seq, kv-head) with 1 kv
 head and G = Hq / Hkv q heads; the layer's K (V) cache [B, Hkv, T, D] is viewed as HND pages [B*Hkv*T/p, 1, p, D].
   AR   : page p = 64 (T is a multiple of 64), request r = (b, h) reads pages r*T/64 + [0, ceil((qpos+1)/64)).
   Snap : page p = 1 + an index list (r*T + position), as bench.py's 'bh1 gather'.
+  SnapC: page p = 64 over the draft's ckv[l] [B, Hkv, Tc, D] (Tc a multiple of 64): request r reads pages
+         r*Tc/64 + [0, ceil((qpos + coff + 1)/64)); the new token's K / V go to row qpos + coff (RoPE at qpos).
 BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=True, use_cuda_graph=True) = the fastest zero-copy variant of
 results/E7/flashinfer_base_{4090,a100}.md (decode: bh64_tc; SnapKV gather: bh1_gather_tc).
 
@@ -66,10 +70,11 @@ FP16_DRAFT = False  # set by e2e_real (--draft_fp16): draft Attn outputs are fp1
 
 
 @triton.jit
-def _append_q(QKV, KVC, QO, INVF, QPOS, sq_r, s_kv, s_b, s_h, s_t, qk_scale, HKV: tl.constexpr, HQ: tl.constexpr,
-              G: tl.constexpr, D: tl.constexpr):
+def _append_q(QKV, KVC, QO, INVF, QPOS, OFF, sq_r, s_kv, s_b, s_h, s_t, qk_scale, HKV: tl.constexpr, HQ: tl.constexpr,
+              G: tl.constexpr, D: tl.constexpr, HAS_OFF: tl.constexpr):
     """M = 1: program (b, h, kv): kv 0 / 1 = e2e_kern._append (same arithmetic), kv 2 = the G rotated, scaled q heads of
-    kv-head h (= _bf_partial's q arithmetic) -> QO [B, HQ * D] bf16."""
+    kv-head h (= _bf_partial's q arithmetic) -> QO [B, HQ * D] bf16. HAS_OFF (compacted SnapKV): K / V stored at row
+    QPOS[b] + OFF[b] (RoPE still at QPOS[b])."""
     r = tl.program_id(0)
     h = tl.program_id(1)
     kv = tl.program_id(2)
@@ -84,6 +89,8 @@ def _append_q(QKV, KVC, QO, INVF, QPOS, sq_r, s_kv, s_b, s_h, s_t, qk_scale, HKV
         isk = (kv == 0).to(tl.float32)
         sgn = tl.where(dd < D // 2, -1.0, 1.0)
         x = x * (isk * tl.cos(ang) + (1.0 - isk)) + isk * sgn * xp * tl.sin(ang)
+        if HAS_OFF:
+            pos = pos + tl.load(OFF + b)
         tl.store(KVC + kv * s_kv + b * s_b + h * s_h + pos * s_t + dd, x.to(tl.bfloat16))
     else:
         qpos = tl.load(QPOS + b)
@@ -145,7 +152,8 @@ class Handler:
         B, hkv, G = st.B, m.hkv, m.G
         self.B, self.hkv, self.G, self.R = B, hkv, G, B * hkv
         self.ar = d is None
-        self.page = 64 if self.ar else 1
+        self.compact = (not self.ar) and bool(getattr(d, "compact", False))  # snapkvc<W>: contiguous buffer d.ckv
+        self.page = 64 if (self.ar or self.compact) else 1
         T = st.T
         assert T % 64 == 0
         dev = st.tc.device
@@ -158,7 +166,11 @@ class Handler:
             nid = d.nidx.view(E.NL, B, hkv)
             assert bool((nid == nid[:1, :, :1]).all()), "nidx differs across layers / kv-heads"
             self.nsel_b = nid[0, :, 0].tolist()
-            self.cap_r, nli = d.idx.shape[-1] + (T - min(st.P_list) + E.WIN), E.NL
+            if self.compact:  # same pages in every layer (contiguous rows of ckv[l])
+                assert d.Tc % 64 == 0
+                self.cap_r, nli = d.Tc // 64, 1
+            else:
+                self.cap_r, nli = d.idx.shape[-1] + (T - min(st.P_list) + E.WIN), E.NL
         key = (dev, nli, self.R * self.cap_r)  # shared by all handlers of this shape: steps run sequentially
         if key not in _IDX:
             _IDX[key] = torch.zeros(nli, self.R * self.cap_r, dtype=torch.int32, device=dev)
@@ -194,8 +206,8 @@ class Handler:
         ahead of the GPU) is accumulated separately in self.wait_s."""
         t0 = time.perf_counter()
         q = np.asarray(qpos, dtype=np.int64)
-        if self.ar:
-            cnt = q + 1
+        if self.ar or self.compact:
+            cnt = q + 1 if self.ar else self.nsel_np + (q + 1 - self.Pm32)  # compact: rows [0, qpos + coff]
             npg = (cnt + 63) // 64
             last = cnt - 64 * (npg - 1)
         else:
@@ -230,9 +242,10 @@ class Handler:
         """in graph, after Attn.prep set qpos: page index lists of this step (all layers)."""
         d, st = self.a.d, self.a.st
         grid = (self.nli, self.R, triton.cdiv(self.cap_r, BLK))
-        if self.ar:
+        if self.ar or self.compact:
             _fill_idx[grid](self.indptr_d, self.indptr_d, self.indptr_d, self.indptr_d, self.idx, 0, 0, 0,
-                            self.idx.stride(0), st.T // 64, HKV=self.hkv, BLK=BLK, HAS_SEL=False, num_warps=4)
+                            self.idx.stride(0), (st.T if self.ar else d.Tc) // 64, HKV=self.hkv, BLK=BLK, HAS_SEL=False,
+                            num_warps=4)
         else:
             _fill_idx[grid](self.indptr_d, d.idx, d.nidx, st.Pm32, self.idx, d.idx.stride(0), d.idx.stride(2),
                             d.nidx.stride(0), self.idx.stride(0), st.T, HKV=self.hkv, BLK=BLK, HAS_SEL=True,
@@ -240,11 +253,12 @@ class Handler:
 
     def __call__(self, qkv, l):
         a, E, m = self.a, self.E, self.a.m
-        tcl = a.st.tc[l]
+        tcl = a.d.ckv[l] if self.compact else a.st.tc[l]
         assert a.M == 1
-        _append_q[(qkv.shape[0], self.hkv, 3)](qkv, tcl, self.q, m.inv, a.qpos, qkv.stride(0), tcl.stride(0),
+        _append_q[(qkv.shape[0], self.hkv, 3)](qkv, tcl, self.q, m.inv, a.qpos, a.d.coff if self.compact else a.qpos,
+                                              qkv.stride(0), tcl.stride(0),
                                               tcl.stride(1), tcl.stride(2), tcl.stride(3), E.D ** -0.5 * LOG2E,
-                                              HKV=self.hkv, HQ=m.hq, G=self.G, D=E.D, num_warps=1)
+                                              HKV=self.hkv, HQ=m.hq, G=self.G, D=E.D, HAS_OFF=self.compact, num_warps=1)
         p, D = self.page, E.D
         k = tcl[0].view(-1, 1, p, D)
         v = tcl[1].view(-1, 1, p, D)
@@ -330,7 +344,7 @@ def _tune_fi(E, m, st, M, draft, reps):
     del g
     t = torch.tensor([statistics.median(ts)], device="cuda")
     E.dist.all_reduce(t, op=E.dist.ReduceOp.MAX)
-    info = {"page": a.fi.page, "plan_info": a.fi.plan_info, "plan_s": a.fi.plan_s[1:],
+    info = {"page": a.fi.page, "compact": a.fi.compact, "plan_info": a.fi.plan_info, "plan_s": a.fi.plan_s[1:],
             "kind": "ar" if draft is None else draft.name, "fp16_out_cast": a.out.dtype == torch.float16}
     return t.item(), info
 
@@ -423,6 +437,7 @@ def spec_planner(dsteps, st):
 def info():
     return {"flashinfer": flashinfer.__version__, "api": "BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=True, "
             "use_cuda_graph=True), paged_run called directly with our output buffer", "layout": "HND zero-copy views: "
-            "AR page 64 (bh64_tc), SnapKV / StreamingLLM page 1 + index list (bh1_gather_tc)",
+            "AR page 64 (bh64_tc), SnapKV / StreamingLLM page 1 + index list (bh1_gather_tc), compacted SnapKV "
+            "(snapkvc) page 64 over the draft's contiguous buffer",
             "q": "rotated + pre-scaled by D^-0.5*log2e (bf16, = our kernel), sm_scale 1/log2e",
             "float_ws_MB": FWS_BYTES / 2 ** 20, "int_ws_MB": IWS_BYTES / 2 ** 20, "stats": dict(STATS)}

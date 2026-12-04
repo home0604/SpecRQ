@@ -3,6 +3,7 @@
 make(name, m, st, cb=None) builds a backend from a config name (the names of the e2e drivers):
   ar | full | bf16            full.FullAttention      target attention (verify / AR), all positions bf16
   snapkv<W>, stream<W>        select.Selection        SnapKV-W / StreamingLLM-W token selection
+  snapkvc<W>                  select.CompactSelection SnapKV-W, selected tokens compacted into a contiguous buffer
   hyb<W>p[L<k>]               rq.Hybrid               SnapKV set bf16 + RQ-k codes for the rest of the prompt
   vqpL<k>+r<R>                rq.RQDraft              old 'p'-format RQ draft (lut_rag / p3 / vqmma kernels)
   vqp<tag>b128kvL<k>+r<R>     vqb.VQB                 block-mean VQ draft (vqgen_l4 kernel); template (d 4 / 8, K <= 256,
@@ -24,7 +25,8 @@ import importlib.util
 import os
 import sys
 
-_BUILTIN = [("full", "FullAttention"), ("select", "Selection"), ("rq", "Hybrid"), ("rq", "RQDraft"), ("vqb", "VQB")]
+_BUILTIN = [("full", "FullAttention"), ("select", "Selection"), ("select", "CompactSelection"), ("rq", "Hybrid"),
+            ("rq", "RQDraft"), ("vqb", "VQB")]
 _EXTRA = []
 
 

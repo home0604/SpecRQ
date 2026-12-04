@@ -8,6 +8,13 @@ chunk, or the FlashInfer plan) are tuned once per key and then reused, within th
 Key: device, world size, M, B, T, prompt lengths, draft name ('target' for the verify / AR forward). Rank 0 decides and
 broadcasts (all ranks use one plan). The tune info gets plan_cache = hit / miss and the key; on a hit the original
 tune info is returned.
+Guard (2026-12-04): new entries of the call sites the opt-in FlashInfer path can take (M = 1 target / AR step and
+SnapKV-kind draft steps) record the --bf16_attn mode they were tuned with (bf16_attn = null / fi / fi_force); a hit whose
+recorded mode differs from this process's raises instead of being used (a FlashInfer plan in a run without --bf16_attn
+would launch zero bf16 splits; an 'ours' plan of a 'fi' run would bypass fi_force). Keys are unchanged, so runs of
+different modes need their own cache file for those entries (the other entries - VQ drafts, verify - do not depend on
+the mode and may be copied between the files). Older entries (no field) are used as before, except a FlashInfer plan
+((0, 0), None) in a run without --bf16_attn.
 """
 from __future__ import annotations
 
@@ -22,6 +29,12 @@ from . import model as MD
 
 def _tup(x):
     return tuple(_tup(y) for y in x) if isinstance(x, (list, tuple)) else x
+
+
+def _fi_mode():
+    """--bf16_attn mode of this process (specrq.specdec.loop.FI.MODE) or None"""
+    from . import loop
+    return getattr(loop.FI, "MODE", None) if loop.FI is not None else None
 
 
 def cached_tune(inner, path):
@@ -44,6 +57,12 @@ def cached_tune(inner, path):
         obj = [hit]
         dist.broadcast_object_list(obj, src=0)
         hit = obj[0]
+        mode = _fi_mode()
+        fi_dep = M == 1 and (draft is None or getattr(draft, "kind", None) == "snapkv")  # = fi_e2e.handles
+        if hit is not None and fi_dep and (hit.get("bf16_attn", mode) != mode or
+                                           (mode is None and "bf16_attn" not in hit and _tup(hit["plan"])[0] == (0, 0))):
+            raise RuntimeError(f"plan cache {path}: entry {key} was tuned with bf16_attn={hit.get('bf16_attn')}, this "
+                               f"run has bf16_attn={mode}; use one VQB_PLAN_CACHE file per --bf16_attn mode")
         if hit is not None:
             st.reset()
             if draft is not None and hasattr(draft, "on_reset"):
@@ -56,6 +75,8 @@ def cached_tune(inner, path):
         finally:
             depth[0] -= 1
         ent = {"plan": plan, "info": info}
+        if fi_dep:
+            ent["bf16_attn"] = mode  # guard above (cache file only; records unchanged)
         mem[key] = json.loads(json.dumps(ent, default=str))
         if MD.RANK == 0:
             allp = json.load(open(path)) if os.path.exists(path) else {}

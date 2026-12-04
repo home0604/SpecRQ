@@ -28,8 +28,9 @@ def test_framework_imports():
     names = [c.__name__ for c in A.backends()]
     assert {"FullAttention", "Selection", "Hybrid", "RQDraft", "VQB"} <= set(names), names
     for n, cls in (("ar", "FullAttention"), ("stream512", "Selection"), ("snapkv4096", "Selection"),
-                   ("vqph4o4b128kvL1+r128", "VQB")):
+                   ("snapkvc4096", "CompactSelection"), ("vqph4o4b128kvL1+r128", "VQB")):
         assert A.lookup(n).__name__ == cls, n
+    assert A.lookup("snapkvc4096").reference_kv("snapkvc4096") == "snapkv4096"  # same tau view as snapkv4096
 
 
 @pytest.mark.parametrize("cmd", DRIVERS, ids=lambda c: " ".join(c))
